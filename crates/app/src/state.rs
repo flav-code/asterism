@@ -35,11 +35,13 @@ pub struct Filters {
     pub query: String,
     pub archived: bool,
     pub agents: bool,
+    /// The map shows one bubble per piece of work.
+    pub grouped: bool,
 }
 
 impl Default for Filters {
     fn default() -> Self {
-        Filters { range_h: Some(24.0), project: None, query: String::new(), archived: true, agents: true }
+        Filters { range_h: Some(24.0), project: None, query: String::new(), archived: true, agents: true, grouped: true }
     }
 }
 

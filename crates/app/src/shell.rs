@@ -289,6 +289,7 @@ impl Shell {
             project: saved.project.clone(),
             archived: saved.archived,
             agents: saved.agents,
+            grouped: saved.grouped,
             ..Filters::default()
         };
         map.update(cx, |m, _| m.active = tab == Tab::Map);
@@ -399,13 +400,16 @@ impl Shell {
     /// Saves the filters and hands them to the views.
     fn filter(&mut self, f: impl FnOnce(&mut Filters), cx: &mut Context<Self>) {
         f(&mut self.filters);
-        let (range, project, archived, agents) = (
+        let (range, project, archived, agents, grouped) = (
             RANGES.iter().find(|r| r.hours == self.filters.range_h).map_or("24h", |r| r.label).to_string(),
             self.filters.project.clone(),
             self.filters.archived,
             self.filters.agents,
+            self.filters.grouped,
         );
-        settings::change(cx, |s| (s.range, s.project, s.archived, s.agents) = (range, project, archived, agents));
+        settings::change(cx, |s| {
+            (s.range, s.project, s.archived, s.agents, s.grouped) = (range, project, archived, agents, grouped);
+        });
         self.push(cx);
     }
 
@@ -414,6 +418,8 @@ impl Shell {
             m.selected = id.clone();
             cx.notify();
         });
+        // Only the map has groups: the timeline and the panel show the latest session of the one selected.
+        let id = id.map(|id| self.map.read(cx).session(id));
         self.timeline.update(cx, |t, cx| {
             t.selected = id.clone();
             cx.notify();
@@ -699,7 +705,7 @@ impl Shell {
                     .iter()
                     .map(|(p, c)| row(format!("p-{p}"), format!("{p} · {c}"), Some(p.to_string()), current.as_deref() == Some(*p))),
             );
-            // What else the map and the timeline show; the menu stays open to flip both.
+            // What else the map and the timeline show; the menu stays open to flip several.
             let check = |id: &'static str, label: String, on: bool, flip: fn(&mut Filters)| {
                 item(id.into(), false)
                     .flex()
@@ -729,7 +735,8 @@ impl Shell {
                 .border_t_1()
                 .border_color(line())
                 .child(check("archived", t!("shell.archived").into_owned(), self.filters.archived, |f| f.archived = !f.archived))
-                .child(check("agents", t!("shell.subagents").into_owned(), self.filters.agents, |f| f.agents = !f.agents));
+                .child(check("agents", t!("shell.subagents").into_owned(), self.filters.agents, |f| f.agents = !f.agents))
+                .child(check("grouped", t!("shell.grouped").into_owned(), self.filters.grouped, |f| f.grouped = !f.grouped));
             popup("project-menu", div().min_w(px(200.0)).child(list).child(checks), "project")
         });
         let project = div()
@@ -2605,7 +2612,7 @@ impl Storage {
 }
 
 /// The files of the map's layout: the one in use, and those that older versions left.
-const LAYOUT_FILES: [&str; 3] = [map::LAYOUT_FILE, "positions-by-range.json", "positions.json"];
+const LAYOUT_FILES: [&str; 4] = [map::LAYOUT_FILE, "positions-by-range-2.json", "positions-by-range.json", "positions.json"];
 
 /// Whether a reset may remove files: always, except in a snapshot build that was not given its own folder
 /// (MDB_DATA_DIR), where the files are the real ones.

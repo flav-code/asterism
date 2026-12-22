@@ -67,6 +67,13 @@ pub fn project_of(cwd: &str) -> String {
     projects().name(cwd)
 }
 
+/// The worktree that holds this folder, the innermost one: even once it is deleted if its path tells, or if git was
+/// asked before.
+#[must_use]
+pub fn worktree_of(cwd: &str) -> Option<String> {
+    projects().worktree(cwd)
+}
+
 /// What git said of each worktree so far, to be saved: a deleted one can't be asked again.
 pub(crate) fn worktrees() -> HashMap<String, String> {
     projects().by_git.clone()
@@ -102,12 +109,21 @@ impl Projects {
         if let Some(project) = self.named.get(cwd) {
             return project.clone();
         }
-        if let Some(repository) = repository_of(Path::new(cwd)) {
+        if let Some((worktree, repository)) = repository_of(folder_of(cwd)) {
+            // The worktree's own folder too: it tells that two folders inside it are of the same one.
+            self.by_git.insert(worktree.to_string_lossy().into_owned(), repository.clone());
             self.by_git.insert(cwd.to_string(), repository);
         }
         let project = self.by_git.get(cwd).cloned().unwrap_or_else(|| project_in_path(cwd));
         self.named.insert(cwd.to_string(), project.clone());
         project
+    }
+
+    fn worktree(&mut self, cwd: &str) -> Option<String> {
+        self.name(cwd); // asks git, once
+        let folder = folder_of(cwd);
+        let by_git = || folder.ancestors().filter(|d| d.to_str().is_some_and(|d| self.by_git.contains_key(d))).last();
+        worktree_in_path(folder).or_else(by_git).map(|d| d.to_string_lossy().into_owned())
     }
 
     /// What git says now wins over what it said then.
@@ -121,9 +137,14 @@ impl Projects {
     }
 }
 
-/// The name of the clone whose worktree holds this folder. A worktree's `.git` is a file that leads to
+/// A session's folder without the separator it may end with, which `ancestors` would keep.
+fn folder_of(cwd: &str) -> &Path {
+    Path::new(cwd.trim_end_matches(['/', '\\']))
+}
+
+/// The worktree that holds this folder, and the name of its clone. A worktree's `.git` is a file that leads to
 /// `<clone>/.git/worktrees/<name>`; a submodule's leads elsewhere, and the worktree may be further up.
-fn repository_of(folder: &Path) -> Option<String> {
+fn repository_of(folder: &Path) -> Option<(&Path, String)> {
     for dir in folder.ancestors().filter(|d| d.is_absolute()) {
         let dot_git = dir.join(".git");
         let Ok(found) = fs::metadata(&dot_git) else { continue };
@@ -136,7 +157,7 @@ fn repository_of(folder: &Path) -> Option<String> {
         let Some(worktrees) = git_dir.parent().filter(|p| p.ends_with(".git/worktrees")) else { continue };
         let clone = worktrees.parent()?.parent()?;
         let clone = fs::canonicalize(clone).unwrap_or_else(|_| clone.to_path_buf());
-        return Some(clone.file_name()?.to_string_lossy().into_owned());
+        return Some((dir, clone.file_name()?.to_string_lossy().into_owned()));
     }
     None
 }
@@ -154,6 +175,20 @@ fn project_in_path(cwd: &str) -> String {
         _ => None,
     });
     project.or(parts.last().copied()).unwrap_or_default().to_string()
+}
+
+/// The worktree that holds this folder as the path alone tells it: the same folders as in `project_in_path`, without
+/// pitwall's `runs`.
+fn worktree_in_path(folder: &Path) -> Option<&Path> {
+    folder.ancestors().find(|dir| {
+        let parts: Vec<&str> = dir.iter().rev().filter_map(|p| p.to_str()).collect();
+        matches!(
+            parts[..],
+            [_, "worktrees", ".claude", ..]
+                | [_, _, "worktrees", "pitwall", ..]
+                | [_, _, "worktrees", _, "products" | "projects", "pitwall", ..]
+        )
+    })
 }
 
 const RECENT_MS: u64 = 2 * 86_400_000;
@@ -406,6 +441,24 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_inside_a_worktree_counts_as_that_worktree() {
+        let data = "/Users/me/Library/Application Support/pitwall";
+        for worktree in [
+            format!("{data}/worktrees/shop/issue-12"),
+            format!("{data}/products/shop/worktrees/api/issue-12"),
+            format!("{data}/products/shop/worktrees/api/issue-12/.claude/worktrees/fix-x"),
+            "/home/me/src/app/.claude/worktrees/fix-x".into(),
+        ] {
+            for inside in ["", "/", "/crates/core"] {
+                assert_eq!(worktree_of(&format!("{worktree}{inside}")).as_deref(), Some(worktree.as_str()), "{worktree}{inside}");
+            }
+        }
+        for folder in ["/home/me/src/app", "/home/me/worktrees/shop", "?", "", &format!("{data}/products/shop/runs/0c7cadea/code")] {
+            assert_eq!(worktree_of(folder), None, "{folder}");
+        }
+    }
+
+    #[test]
     fn a_worktree_belongs_to_its_clone_even_once_deleted() {
         let root = std::env::temp_dir().join(format!("asterism-worktree-test-{}", std::process::id()));
         let folder = |path: &str, git: Option<String>| {
@@ -445,6 +498,10 @@ mod tests {
         for (folder, project) in expected {
             assert_eq!(seen.name(folder), project, "{folder}");
         }
+        let deep = folder("src/api-worktrees/fix-x/src/routes", None);
+        assert_eq!((seen.name(&deep), seen.worktree(&deep)), ("api".into(), Some(beside.clone())));
+        assert_eq!((seen.worktree(&submodule), seen.worktree(&review)), (Some(second.clone()), Some(review.clone())));
+        assert_eq!((seen.worktree(&shots), seen.worktree(&plain)), (None, None));
 
         fs::remove_dir_all(&root).unwrap();
         // the next launch, which may ask before it has read what the last one saved
@@ -454,5 +511,6 @@ mod tests {
         for (folder, project) in expected {
             assert_eq!((seen.name(folder), later.name(folder)), (project.into(), project.into()), "{folder}");
         }
+        assert_eq!((later.worktree(&deep), later.worktree(&beside)), (Some(beside.clone()), Some(beside)));
     }
 }

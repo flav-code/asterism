@@ -87,6 +87,8 @@ pub fn graph(g: &Graph) -> Graph {
         })
         .collect();
     for n in &mut g.nodes {
+        // The names that group sessions are made up too: what they give stays, as if each group were a worktree.
+        n.worktree = crate::bubbles::work_of(n);
         n.title = match n.kind {
             NodeKind::Agent => pick(AGENTS, &n.id).to_string(),
             NodeKind::Remote => "Session on another machine".to_string(),

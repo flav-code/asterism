@@ -3,6 +3,7 @@
 //! keeps, with those of other machines over SSH); the window only ever reads their latest result.
 // Windows: a GUI app, or Windows opens an empty console next to the window (and closing it quits the app).
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod bubbles;
 mod dash;
 #[cfg(feature = "snapshot")]
 mod demo;
