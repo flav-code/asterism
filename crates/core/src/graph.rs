@@ -541,7 +541,7 @@ impl Visualizer {
         let mut order: Vec<String> = Vec::new();
         let mut edges: Vec<Edge> = Vec::new();
         let mut reports: Vec<Msg> = Vec::new();
-        let mut cli: HashMap<String, Vec<String>> = HashMap::new(); // node → its transcript ids
+        let mut cli: HashMap<String, Vec<String>> = HashMap::new(); // node → its transcript ids, each once
         let mut titles: HashMap<String, Vec<String>> = HashMap::new();
         let mut cli_to_node: HashMap<String, String> = HashMap::new();
         let mut by_socket: HashMap<String, String> = HashMap::new();
@@ -557,8 +557,11 @@ impl Visualizer {
             (n.model, n.profile, n.branch, n.turns, n.scheduled) =
                 (d.model.clone(), Some(d.profile.clone()), d.branch.clone(), d.turns, d.scheduled);
             n.prs = d.prs.iter().map(|p| PrView { n: p.n, url: p.url.clone(), state: p.state.clone(), repo: p.repo.clone() }).collect();
-            let ids: Vec<String> = d.cli.iter().chain(&d.prior_cli).cloned().collect();
-            for c in &ids {
+            let mut ids: Vec<String> = Vec::new();
+            for c in d.cli.iter().chain(&d.prior_cli) {
+                if !ids.contains(c) {
+                    ids.push(c.clone());
+                }
                 cli_to_node.insert(c.clone(), d.id.clone());
             }
             cli.insert(d.id.clone(), ids);
@@ -619,7 +622,11 @@ impl Visualizer {
                 n
             });
             titles.entry(id.clone()).or_default().extend(r.names.iter().cloned());
-            cli.entry(id.clone()).or_default().push(r.session.clone());
+            // The desktop file names it too while the session is open.
+            let ids = cli.entry(id.clone()).or_default();
+            if !ids.contains(&r.session) {
+                ids.push(r.session.clone());
+            }
             cli_to_node.insert(r.session.clone(), id.clone());
             if let Some(b) = &r.bridge {
                 by_socket.insert(format!("bridge:{b}"), id.clone());
@@ -1262,6 +1269,52 @@ mod tests {
         let mut ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
         ids.sort();
         assert_eq!(ids, ["cli:s8", "local_abc"]);
+        fs::remove_dir_all(&home).ok();
+    }
+
+    /// The desktop file and the live registry both name an open desktop session's transcript: it is read once.
+    #[test]
+    fn a_transcript_named_twice_counts_once() {
+        let home = std::env::temp_dir().join(format!("asterism-twice-test-{}", std::process::id()));
+        let (dir, live) = (home.join(".claude/projects/-srv-api"), home.join(".claude/sessions"));
+        fs::create_dir_all(&live).unwrap();
+        let reply = |id: &str, out: u64| {
+            serde_json::json!({ "type": "assistant", "timestamp": "2026-11-08T10:01:00Z",
+                "message": { "id": id, "model": "claude-opus-5-5", "usage": { "output_tokens": out }, "content": [{ "type": "text", "text": "Done" }] } })
+            .to_string()
+                + "\n"
+        };
+        for c in ["open", "closed", "term"] {
+            let agents = dir.join(c).join("subagents");
+            fs::create_dir_all(&agents).unwrap();
+            fs::write(dir.join(format!("{c}.jsonl")), reply(&format!("msg_{c}"), 100)).unwrap();
+            fs::write(agents.join(format!("agent-{c}.jsonl")), reply(&format!("msg_{c}_agent"), 7)).unwrap();
+            fs::write(agents.join(format!("agent-{c}.meta.json")), "{}").unwrap();
+        }
+        let entry = |pid: u32, session: &str, host: Option<&str>| {
+            let r = serde_json::json!({ "pid": pid, "sessionId": session, "cwd": "/srv/api", "hostSessionId": host });
+            fs::write(live.join(format!("{pid}.json")), r.to_string()).unwrap();
+        };
+        entry(7, "open", Some("local_open"));
+        entry(8, "term", None);
+        let session = |id: &str, cli: &str, prior: &[&str]| DesktopSession {
+            id: id.into(),
+            cli: Some(cli.into()),
+            prior_cli: prior.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        };
+        let desktop = [session("local_open", "open", &["open"]), session("local_closed", "closed", &[])];
+
+        let mut viz = Visualizer::default();
+        let procs = [agent(7, "claude"), agent(8, "claude")];
+        viz.build(&home, &desktop, &procs, 1_800_000_000_000); // the first build reads the files
+        let g = viz.build(&home, &desktop, &procs, 1_800_000_000_000);
+        for (id, agent) in [("local_open", "agent:open"), ("local_closed", "agent:closed"), ("cli:term", "agent:term")] {
+            let n = g.nodes.iter().find(|n| n.id == id).unwrap();
+            assert_eq!(n.tok.map(|t| (t.o, t.t)), Some((107, 107)), "{id}");
+            let edges = g.edges.iter().filter(|e| e.kind == EdgeKind::Agent && e.from == id && e.to == agent).count();
+            assert_eq!(edges, 1, "{id}");
+        }
         fs::remove_dir_all(&home).ok();
     }
 
