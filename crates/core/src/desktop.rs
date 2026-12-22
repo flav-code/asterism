@@ -1,7 +1,7 @@
 //! The desktop app's session files (`local_<id>.json`, one per session, in each app profile). They are large
 //! (they hold turn reports), so each is decoded once into the few fields used here, and again only when it changes.
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -173,7 +173,8 @@ fn files(home: &Path) -> Vec<(PathBuf, String)> {
 
 #[derive(Default)]
 pub struct DesktopStore {
-    files: HashMap<PathBuf, Decoded>,
+    /// By path: the sessions come in the same order each time.
+    files: BTreeMap<PathBuf, Decoded>,
 }
 
 /// A session file as it was last decoded: read again only when its date or size changes.

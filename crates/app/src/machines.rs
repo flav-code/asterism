@@ -116,6 +116,7 @@ pub fn sync(machines: &[Machine], lang: &str) {
                 child.kill().ok();
             }
             locked(&REMOTES).remove(name);
+            graph::send_again();
         }
         keep
     });
@@ -189,7 +190,11 @@ fn follow(m: &Machine, lang: &str, stop: &AtomicBool, ssh: &Mutex<Option<Child>>
         let started = Instant::now();
         let ended = session(m, lang, stop, ssh);
         // Its sessions leave the map until it is back: nobody knows what they do now. What they cost stays.
-        set(&m.name, |r| r.graph = None);
+        set(&m.name, |r| {
+            if r.graph.take().is_some() {
+                graph::send_again();
+            }
+        });
         let failed = match ended {
             Ok(None) => None,
             Ok(Some(Platform { system, processor })) => {
@@ -297,6 +302,9 @@ fn session(m: &Machine, lang: &str, stop: &AtomicBool, slot: &Mutex<Option<Child
             r.graph = g.or(r.graph.take());
             r.usage = u.or(r.usage.take());
         });
+        if map || usage {
+            graph::send_again();
+        }
     }
     if let Some(mut c) = locked(slot).take() {
         c.kill().ok();

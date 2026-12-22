@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A SendMessage call, and what its result said.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -23,7 +23,7 @@ pub struct Sent {
 }
 
 /// The session's latest move: its last tool call, or "reply" for a text answer.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Move {
     pub tool: String,
     pub detail: String,
@@ -59,6 +59,11 @@ impl Transcript {
     pub fn complete(&self) -> bool {
         self.offset >= self.size
     }
+}
+
+/// A file's date in ms since the epoch; 0 when it has none.
+pub(crate) fn ms(t: Option<SystemTime>) -> u64 {
+    t.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -184,25 +189,24 @@ impl Transcripts {
         self.files.values().map(|t| t.offset).sum()
     }
 
-    /// Reads what was appended to `path` since the last call; None when the file is gone.
-    pub fn scan(&mut self, path: &Path, usage: &mut Usage, now_ms: u64) -> Option<&Transcript> {
-        let mut no_limit = u64::MAX;
-        self.scan_within(path, usage, now_ms, &mut no_limit)
-    }
-
-    /// `scan`, reading at most `budget` bytes (taken from it): the rest waits for a later call.
-    pub fn scan_within(&mut self, path: &Path, usage: &mut Usage, now_ms: u64, budget: &mut u64) -> Option<&Transcript> {
-        let md = fs::metadata(path).ok()?;
-        let len = md.len();
+    /// Notes what the file system just said of `path`: `read` goes up to there without asking it again.
+    pub fn look(&mut self, path: &Path, md: &fs::Metadata) {
         let st = self
             .files
             .entry(path.to_path_buf())
             .or_insert_with(|| Transcript { agent: path.components().any(|c| c.as_os_str() == "subagents"), ..Default::default() });
-        if len < st.offset {
+        if md.len() < st.offset {
             *st = Transcript { agent: st.agent, ..Default::default() }; // rewritten from scratch
         }
-        st.modified = md.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
-        st.size = len;
+        st.modified = ms(md.modified().ok());
+        st.size = md.len();
+    }
+
+    /// Reads what `path` had gained when last looked at, at most `budget` bytes (taken from it): the rest waits for a
+    /// later call. The file is not touched when it gained nothing. None when it was never looked at or can't be read.
+    pub fn read(&mut self, path: &Path, usage: &mut Usage, now_ms: u64, budget: &mut u64) -> Option<&Transcript> {
+        let st = self.files.get_mut(path)?;
+        let len = st.size;
         if len > st.offset && *budget > 0 {
             let mut f = fs::File::open(path).ok()?;
             f.seek(SeekFrom::Start(st.offset)).ok()?;
@@ -242,9 +246,11 @@ mod tests {
         fs::write(&path, format!("{line}\n").repeat(100)).unwrap();
         let (mut t, mut usage) = (Transcripts::default(), Usage::default());
         let mut budget = 1000;
-        assert!(!t.scan_within(&path, &mut usage, 0, &mut budget).unwrap().complete());
+        t.look(&path, &fs::metadata(&path).unwrap());
+        assert!(!t.read(&path, &mut usage, 0, &mut budget).unwrap().complete());
         assert_eq!(budget, 0, "the whole budget is used");
-        assert!(t.scan(&path, &mut usage, 0).unwrap().complete());
+        budget = u64::MAX;
+        assert!(t.read(&path, &mut usage, 0, &mut budget).unwrap().complete());
         fs::remove_dir_all(&dir).ok();
     }
 
