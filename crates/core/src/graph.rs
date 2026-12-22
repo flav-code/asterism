@@ -2,7 +2,7 @@
 //! whom, and every message they sent each other. Plus token usage over every transcript, read in the background.
 use crate::desktop::{DesktopSession, DesktopStore};
 use crate::sessions;
-use crate::transcripts::{Move, Transcripts};
+use crate::transcripts::{Move, Sent, Transcripts, ms};
 use crate::usage::{self, Biggest, DayKey, PRICES, Totals, Usage};
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ pub enum NodeKind {
     Remote,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrView {
     pub n: u64,
     pub url: String,
@@ -44,7 +44,7 @@ pub struct PrView {
     pub repo: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Tok {
     pub o: u64,
     pub t: u64,
@@ -60,7 +60,7 @@ impl Tok {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub id: String,
     pub kind: NodeKind,
@@ -103,7 +103,7 @@ pub enum EdgeKind {
     Agent,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Edge {
     pub from: String,
     pub to: String,
@@ -119,7 +119,7 @@ pub enum MsgKind {
     Report,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Msg {
     pub id: String,
     pub from: String,
@@ -138,6 +138,13 @@ pub struct Graph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub messages: Vec<Msg>,
+}
+
+impl Graph {
+    /// Whether both show the same: everything but when they were made.
+    fn same(&self, other: &Graph) -> bool {
+        self.nodes == other.nodes && self.edges == other.edges && self.messages == other.messages
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -230,18 +237,6 @@ fn title_key(t: &str) -> String {
     t.trim().to_lowercase()
 }
 
-fn modified_ms(p: &Path) -> u64 {
-    fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|m| m.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
-}
-
-fn created_ms(p: &Path) -> u64 {
-    fs::metadata(p)
-        .ok()
-        .and_then(|m| m.created().or_else(|_| m.modified()).ok())
-        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
 fn entries(path: &Path) -> impl Iterator<Item = PathBuf> {
     fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path())
 }
@@ -287,35 +282,36 @@ fn registry(home: &Path) -> Vec<Registered> {
         .collect()
 }
 
-/// A subagent of a transcript: `<transcript>/subagents/agent-<id>.meta.json` and `.jsonl`.
+/// A subagent of a transcript, by its files: `<transcript>/subagents/agent-<id>.meta.json` and `.jsonl`.
+#[derive(Default)]
 struct Subagent {
-    id: String,
-    title: Option<String>,
-    agent_type: Option<String>,
-    created: u64,
-    last: u64,
-    transcript: PathBuf,
+    /// None while it has no meta file: it is not on the map then.
+    meta: Option<Meta>,
+    transcript: Option<PathBuf>,
 }
 
-fn subagents(transcript: &Path) -> Vec<Subagent> {
-    let dir = transcript.with_extension("").join("subagents");
-    entries(&dir)
-        .filter_map(|meta| {
-            let name = meta.file_name()?.to_str()?;
-            let id = name.strip_prefix("agent-")?.strip_suffix(".meta.json")?.to_string();
-            let m: Value = serde_json::from_slice(&fs::read(&meta).ok()?).unwrap_or_default();
-            let jsonl = dir.join(format!("agent-{id}.jsonl"));
-            let last = modified_ms(&jsonl).max(modified_ms(&meta));
-            Some(Subagent {
-                title: m.get("description").and_then(Value::as_str).map(str::to_string),
-                agent_type: m.get("agentType").and_then(Value::as_str).map(str::to_string),
-                created: created_ms(&meta),
-                last,
-                transcript: jsonl,
-                id,
-            })
+/// What a subagent's meta file said when it was last parsed: again only when its date or size changes.
+struct Meta {
+    modified: Option<SystemTime>,
+    size: u64,
+    created: u64,
+    title: Option<String>,
+    agent_type: Option<String>,
+}
+
+impl Meta {
+    /// None when the file can't be read: the next build tries again.
+    fn parse(path: &Path, md: &fs::Metadata) -> Option<Meta> {
+        let m: Value = serde_json::from_slice(&fs::read(path).ok()?).unwrap_or_default();
+        let s = |k: &str| m.get(k).and_then(Value::as_str).map(str::to_string);
+        Some(Meta {
+            modified: md.modified().ok(),
+            size: md.len(),
+            created: ms(md.created().or_else(|_| md.modified()).ok()),
+            title: s("description"),
+            agent_type: s("agentType"),
         })
-        .collect()
+    }
 }
 
 fn node(id: &str, kind: NodeKind, title: &str, project: &str) -> Node {
@@ -357,8 +353,10 @@ pub struct Visualizer {
     all: Vec<PathBuf>,
     scanned: usize,
     ready: bool,
-    /// Transcript id → path, for the main transcripts.
-    index: HashMap<String, PathBuf>,
+    /// Transcript id → path, for the main transcripts, in the same order at each build.
+    index: BTreeMap<String, PathBuf>,
+    /// The subagents of each session, by the session's folder (its transcript's path without `.jsonl`) then by id.
+    agents: HashMap<PathBuf, BTreeMap<String, Subagent>>,
     /// The last map: who each transcript belongs to, for usage per session.
     cli_to_node: HashMap<String, String>,
     builds: u64,
@@ -442,25 +440,48 @@ impl Visualizer {
         Visualizer { transcripts: s.transcripts, usage: s.usage, ..Default::default() }
     }
 
+    /// Every transcript there is, and the subagents of each session. The file system is asked about each file here,
+    /// once per build, and a meta file is opened only when it changed.
     fn list(&mut self, home: &Path) {
-        let projects = home.join(".claude/projects");
-        let mut all = Vec::new();
+        let is_transcript = |f: &Path| f.extension().is_some_and(|e| e == "jsonl");
+        let (mut all, mut bytes, mut before) = (Vec::with_capacity(self.all.len()), 0, std::mem::take(&mut self.agents));
         self.index.clear();
-        for dir in entries(&projects) {
-            for f in entries(&dir) {
-                if f.extension().is_some_and(|e| e == "jsonl") {
-                    if let Some(stem) = f.file_stem().and_then(|s| s.to_str()) {
-                        self.index.insert(stem.to_string(), f.clone());
-                    }
-                    all.push(f);
-                } else if f.is_dir() {
-                    all.extend(entries(&f.join("subagents")).filter(|a| a.extension().is_some_and(|e| e == "jsonl")));
+        for f in entries(&home.join(".claude/projects")).flat_map(|dir| entries(&dir).collect::<Vec<_>>()) {
+            if is_transcript(&f) {
+                let Ok(md) = fs::metadata(&f) else { continue };
+                self.transcripts.look(&f, &md);
+                bytes += md.len();
+                if let Some(stem) = f.file_stem().and_then(|s| s.to_str()) {
+                    self.index.insert(stem.to_string(), f.clone());
                 }
+                all.push(f);
+                continue;
+            }
+            // Else a session's folder, named after its transcript.
+            let (mut known, mut agents) = (before.remove(&f).unwrap_or_default(), BTreeMap::<String, Subagent>::new());
+            for a in entries(&f.join("subagents")) {
+                let id = |end: &str| Some(a.file_name()?.to_str()?.strip_prefix("agent-")?.strip_suffix(end)?.to_string());
+                if is_transcript(&a) {
+                    let Ok(md) = fs::metadata(&a) else { continue };
+                    self.transcripts.look(&a, &md);
+                    bytes += md.len();
+                    if let Some(id) = id(".jsonl") {
+                        agents.entry(id).or_default().transcript = Some(a.clone());
+                    }
+                    all.push(a);
+                } else if let (Some(id), Ok(md)) = (id(".meta.json"), fs::metadata(&a)) {
+                    let same = |m: &Meta| m.modified == md.modified().ok() && m.size == md.len();
+                    let meta = known.remove(&id).and_then(|a| a.meta).filter(same).or_else(|| Meta::parse(&a, &md));
+                    agents.entry(id).or_default().meta = meta;
+                }
+            }
+            if !agents.is_empty() {
+                self.agents.insert(f, agents);
             }
         }
         if !self.ready {
-            all.sort_by_cached_key(|f| Reverse(modified_ms(f)));
-            self.total_bytes = all.iter().map(|f| fs::metadata(f).map_or(0, |m| m.len())).sum();
+            all.sort_by_cached_key(|f| Reverse(self.transcripts.files[f].modified));
+            self.total_bytes = bytes;
         }
         self.all = all;
     }
@@ -470,12 +491,14 @@ impl Visualizer {
     fn full_scan_step(&mut self, now_ms: u64, budget: &mut u64) {
         if self.ready {
             for f in &self.all {
-                self.transcripts.scan(f, &mut self.usage, now_ms);
+                self.transcripts.read(f, &mut self.usage, now_ms, budget);
             }
+            // Still all read, those that are new too.
+            self.scanned = self.all.len();
         } else {
             while self.scanned < self.all.len() && *budget > 0 {
                 let f = self.all[self.scanned].clone();
-                if !self.transcripts.scan_within(&f, &mut self.usage, now_ms, budget).is_none_or(|t| t.complete()) {
+                if !self.transcripts.read(&f, &mut self.usage, now_ms, budget).is_none_or(|t| t.complete()) {
                     break;
                 }
                 self.scanned += 1;
@@ -489,11 +512,16 @@ impl Visualizer {
     /// of the sessions that run.
     pub fn build(&mut self, home: &Path, desktop: &[DesktopSession], live: &HashSet<u32>, now_ms: u64) -> Graph {
         self.list(home);
+        // Once all was read, what the files gained since is read first: a new session is on this map already.
+        let ready = self.ready;
+        if ready {
+            self.full_scan_step(now_ms, &mut { u64::MAX });
+        }
         let mut nodes: HashMap<String, Node> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
         let mut edges: Vec<Edge> = Vec::new();
         let mut reports: Vec<Msg> = Vec::new();
-        let mut cli: HashMap<String, Vec<String>> = HashMap::new(); // node → its transcript ids
+        let mut cli: HashMap<String, Vec<String>> = HashMap::new(); // node → its transcript ids, each once
         let mut titles: HashMap<String, Vec<String>> = HashMap::new();
         let mut cli_to_node: HashMap<String, String> = HashMap::new();
         let mut by_socket: HashMap<String, String> = HashMap::new();
@@ -509,8 +537,11 @@ impl Visualizer {
             (n.model, n.profile, n.branch, n.turns, n.scheduled) =
                 (d.model.clone(), Some(d.profile.clone()), d.branch.clone(), d.turns, d.scheduled);
             n.prs = d.prs.iter().map(|p| PrView { n: p.n, url: p.url.clone(), state: p.state.clone(), repo: p.repo.clone() }).collect();
-            let ids: Vec<String> = d.cli.iter().chain(&d.prior_cli).cloned().collect();
-            for c in &ids {
+            let mut ids: Vec<String> = Vec::new();
+            for c in d.cli.iter().chain(&d.prior_cli) {
+                if !ids.contains(c) {
+                    ids.push(c.clone());
+                }
                 cli_to_node.insert(c.clone(), d.id.clone());
             }
             cli.insert(d.id.clone(), ids);
@@ -558,7 +589,11 @@ impl Visualizer {
                 n
             });
             titles.entry(id.clone()).or_default().extend(r.names.iter().cloned());
-            cli.entry(id.clone()).or_default().push(r.session.clone());
+            // The desktop file names it too while the session is open.
+            let ids = cli.entry(id.clone()).or_default();
+            if !ids.contains(&r.session) {
+                ids.push(r.session.clone());
+            }
             cli_to_node.insert(r.session.clone(), id.clone());
             if let Some(b) = &r.bridge {
                 by_socket.insert(format!("bridge:{b}"), id.clone());
@@ -598,7 +633,7 @@ impl Visualizer {
 
         // Titles name sessions in messages; on a clash the live, most recent one wins (it is set last).
         let mut by_title: HashMap<String, String> = HashMap::new();
-        let mut ranked: Vec<&Node> = nodes.values().collect();
+        let mut ranked: Vec<&Node> = order.iter().map(|id| &nodes[id]).collect();
         ranked.sort_by_key(|n| (n.live, n.last_at));
         for n in ranked {
             for t in titles.get(&n.id).into_iter().flatten().filter(|t| !t.is_empty()) {
@@ -607,99 +642,93 @@ impl Visualizer {
         }
 
         // Transcripts: messages, latest move, tokens; subagents. Before the full scan, recent sessions only.
-        let cutoff = if self.ready { 0 } else { now_ms.saturating_sub(SCAN_DAYS * 86_400_000) };
-        let mut budget = match (self.ready, self.builds) {
-            (true, _) => u64::MAX,
-            (false, 0) => FIRST_READ,
-            _ => READ_BUDGET,
-        };
-        self.builds += 1;
-        let mut messages: Vec<Msg> = Vec::new();
+        let cutoff = if ready { 0 } else { now_ms.saturating_sub(SCAN_DAYS * 86_400_000) };
         // Open and recent sessions first, so what the map shows first fills in first.
         let mut first: Vec<String> = order.clone();
-        first.sort_by_key(|id| Reverse((nodes[id].live, nodes[id].last_at)));
-        for id in first {
-            let (is_live, last_at) = (nodes[&id].live, nodes[&id].last_at);
-            if !is_live && last_at < cutoff {
-                continue;
+        first.sort_by_cached_key(|id| Reverse((nodes[id].live, nodes[id].last_at)));
+        first.retain(|id| nodes[id].live || nodes[id].last_at >= cutoff);
+        // The transcripts of a session that are there.
+        let index = &self.index;
+        let paths = |id: &String| cli.get(id).into_iter().flatten().filter_map(|c| index.get(c));
+        let mut budget = if self.builds == 0 { FIRST_READ } else { READ_BUDGET };
+        self.builds += 1;
+        if !ready {
+            for path in first.iter().flat_map(paths) {
+                let agents = self.agents.get(&path.with_extension("")).into_iter().flat_map(BTreeMap::values);
+                for f in std::iter::once(path).chain(agents.filter_map(|a| a.transcript.as_ref())) {
+                    self.transcripts.read(f, &mut self.usage, now_ms, &mut budget);
+                }
             }
-            for c in cli.get(&id).cloned().unwrap_or_default() {
-                let Some(path) = self.index.get(&c).cloned() else { continue };
-                let Some(st) = self.transcripts.scan_within(&path, &mut self.usage, now_ms, &mut budget) else { continue };
-                let (tokens, last, title) = (st.tokens.total, st.last.clone(), st.title.clone());
-                messages.extend(st.sent.iter().map(|s| Msg {
-                    id: s.id.clone(),
-                    from: id.clone(),
-                    to: s.to.clone(),
-                    ts: s.ts,
-                    summary: s.summary.clone(),
-                    text: s.text.clone(),
-                    ok: s.ok,
-                    note: s.note.clone(),
-                    kind: MsgKind::Message,
-                }));
-                let mut agents = Vec::new();
-                for a in subagents(&path) {
-                    let atok = self
-                        .transcripts
-                        .scan_within(&a.transcript, &mut self.usage, now_ms, &mut budget)
-                        .map(|t| Tok::default().add(&t.tokens.total));
-                    agents.push((a, atok));
+        }
+        let files = &self.transcripts.files;
+        // Each message with the session it was read from; only the ones kept are copied.
+        let mut sent: Vec<(&Sent, &str)> = Vec::new();
+        for id in &first {
+            for path in paths(id) {
+                let Some(st) = files.get(path) else { continue };
+                sent.extend(st.sent.iter().map(|s| (s, id.as_str())));
+                let n = nodes.get_mut(id).expect("listed above");
+                if st.tokens.total.n > 0 {
+                    n.tok = Some(n.tok.unwrap_or_default().add(&st.tokens.total));
                 }
-                let n = nodes.get_mut(&id).expect("listed above");
-                if tokens.n > 0 {
-                    n.tok = Some(n.tok.unwrap_or_default().add(&tokens));
-                }
-                if let Some(m) = last {
+                if let Some(m) = &st.last {
                     n.last_at = n.last_at.max(m.ts);
                     if n.now.as_ref().is_none_or(|old| m.ts > old.ts) {
-                        n.now = Some(m);
+                        n.now = Some(m.clone());
                     }
                 }
                 if n.kind == NodeKind::Cli
                     && n.title == cli_title
-                    && let Some(t) = title
+                    && let Some(t) = &st.title
                 {
-                    n.title = t;
+                    n.title = t.clone();
                 }
-                let (project, archived) = (n.project.clone(), n.archived);
-                for (a, atok) in agents {
+                let (project, archived, mut tok) = (n.project.clone(), n.archived, n.tok);
+                for (a, Subagent { meta, transcript }) in self.agents.get(&path.with_extension("")).into_iter().flatten() {
+                    let Some(meta) = meta else { continue };
+                    let ast = transcript.as_ref().and_then(|t| files.get(t));
+                    let atok = ast.map(|t| Tok::default().add(&t.tokens.total));
                     if let Some(t) = atok {
-                        let n = nodes.get_mut(&id).expect("listed above");
-                        n.tok = Some(n.tok.unwrap_or_default().plus(t));
+                        tok = Some(tok.unwrap_or_default().plus(t));
                     }
-                    let aid = format!("agent:{}", a.id);
-                    let running = now_ms.saturating_sub(a.last) < 90_000;
-                    let mut an = node(&aid, NodeKind::Agent, &a.title.unwrap_or_else(|| a.id.chars().take(7).collect()), &project);
-                    (an.parent, an.agent_type, an.tok) = (Some(id.clone()), Some(a.agent_type.unwrap_or_else(|| "agent".into())), atok);
-                    (an.created_at, an.last_at, an.live, an.archived) = (a.created, a.last, running, archived);
+                    let last = ms(meta.modified).max(ast.map_or(0, |t| t.modified));
+                    let aid = format!("agent:{a}");
+                    let running = now_ms.saturating_sub(last) < 90_000;
+                    let title = meta.title.clone().unwrap_or_else(|| a.chars().take(7).collect());
+                    let mut an = node(&aid, NodeKind::Agent, &title, &project);
+                    (an.parent, an.agent_type, an.tok) =
+                        (Some(id.clone()), Some(meta.agent_type.clone().unwrap_or_else(|| "agent".into())), atok);
+                    (an.created_at, an.last_at, an.live, an.archived) = (meta.created, last, running, archived);
                     an.status = if running { "busy" } else { "done" }.into();
-                    edges.push(Edge { from: id.clone(), to: aid.clone(), kind: EdgeKind::Agent, at: a.created });
+                    edges.push(Edge { from: id.clone(), to: aid.clone(), kind: EdgeKind::Agent, at: meta.created });
                     if !nodes.contains_key(&aid) {
                         order.push(aid.clone());
                     }
                     nodes.insert(aid, an);
                 }
+                nodes.get_mut(id).expect("listed above").tok = tok;
             }
         }
 
         // Resumed and forked sessions copy their history: keep one copy of each message, owned by the oldest session
         // (the real sender), preferring a copy that has its result.
-        let mut by_id: HashMap<String, Msg> = HashMap::new();
-        for m in messages {
+        let mut by_id: HashMap<&str, (&Sent, &str)> = HashMap::new();
+        for (m, from) in sent {
             let created = |id: &str| nodes.get(id).map_or(0, |n| n.created_at);
-            let better = match by_id.get(&m.id) {
+            let better = match by_id.get(m.id.as_str()) {
                 None => true,
-                Some(o) => (o.ok.is_none() && m.ok.is_some()) || (o.ok.is_none() == m.ok.is_none() && created(&m.from) < created(&o.from)),
+                Some((o, first)) => {
+                    (o.ok.is_none() && m.ok.is_some()) || (o.ok.is_none() == m.ok.is_none() && created(from) < created(first))
+                }
             };
             if better {
-                by_id.insert(m.id.clone(), m);
+                by_id.insert(&m.id, (m, from));
             }
         }
         let mut resolved = Vec::new();
-        let mut kept: Vec<Msg> = by_id.into_values().collect();
-        kept.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.id.cmp(&b.id)));
-        for mut m in kept {
+        let mut kept: Vec<(&Sent, &str)> = by_id.into_values().collect();
+        kept.sort_by(|(a, _), (b, _)| a.ts.cmp(&b.ts).then(a.id.cmp(&b.id)));
+        for (m, from) in kept {
             let to = match resolve_target(&m.to, &by_socket, &by_title) {
                 Some(t) => t,
                 None if m.ok == Some(false) => continue, // failed sends to unknown names would only add junk nodes
@@ -726,10 +755,10 @@ impl Visualizer {
                 }
             };
             if !nodes.contains_key(&to) {
-                let project = nodes.get(&m.from).map_or_else(|| "?".to_string(), |n| n.project.clone());
+                let project = nodes.get(from).map_or_else(|| "?".to_string(), |n| n.project.clone());
                 let n = if let Some(agent) = to.strip_prefix("agent:") {
                     let mut a = node(&to, NodeKind::Agent, &agent.chars().take(7).collect::<String>(), &project);
-                    (a.parent, a.agent_type, a.status) = (Some(m.from.clone()), Some("agent".into()), "done".into());
+                    (a.parent, a.agent_type, a.status) = (Some(from.to_string()), Some("agent".into()), "done".into());
                     a
                 } else {
                     // The title the result quoted, as in `… ("Some title")`.
@@ -746,14 +775,25 @@ impl Visualizer {
             if t.created_at == 0 || t.created_at > m.ts {
                 t.created_at = m.ts;
             }
-            m.to = to;
-            resolved.push(m);
+            resolved.push(Msg {
+                id: m.id.clone(),
+                from: from.to_string(),
+                to,
+                ts: m.ts,
+                summary: m.summary.clone(),
+                text: m.text.clone(),
+                ok: m.ok,
+                note: m.note.clone(),
+                kind: MsgKind::Message,
+            });
         }
         resolved.extend(reports.into_iter().filter(|r| nodes.contains_key(&r.from)));
         resolved.sort_by_key(|m| m.ts);
         edges.retain(|e| nodes.contains_key(&e.from) && nodes.contains_key(&e.to));
 
-        self.full_scan_step(now_ms, &mut budget);
+        if !ready {
+            self.full_scan_step(now_ms, &mut budget);
+        }
         self.cli_to_node = cli_to_node;
         self.titles =
             nodes.values().map(|n| (n.id.clone(), Titled { title: n.title.clone(), project: n.project.clone(), kind: n.kind })).collect();
@@ -856,49 +896,84 @@ pub fn read_again() {
     READ_AGAIN.store(true, Ordering::Relaxed);
 }
 
+/// Set by `send_again`, taken by `follow` at its next step.
+static SEND_AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// Makes `follow` send its map at its next step even if it is the one last sent: what the caller adds to it changed.
+pub fn send_again() {
+    SEND_AGAIN.store(true, Ordering::Relaxed);
+}
+
+/// What `follow` keeps from one step to the next.
+struct Follower {
+    store: DesktopStore,
+    viz: Visualizer,
+    sys: sysinfo::System,
+    /// The map and the usage last sent, and what that usage was made from: the replies counted and how far the
+    /// reading was.
+    graph: Arc<Graph>,
+    usage: Arc<UsageView>,
+    usage_of: Option<(u64, usize, bool)>,
+}
+
+impl Follower {
+    fn new(viz: Visualizer) -> Follower {
+        let sys = sysinfo::System::new().expect("sysinfo supports this OS");
+        Follower { store: DesktopStore::default(), viz, sys, graph: Arc::default(), usage: Arc::default(), usage_of: None }
+    }
+
+    /// Builds the map from the files under `home`. False when it shows nothing new and neither does the usage.
+    fn step(&mut self, home: &Path) -> bool {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
+        self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        let live: HashSet<u32> = self.sys.processes().keys().map(|p| p.as_u32()).collect();
+        let desktop = self.store.refresh(home);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let graph = self.viz.build(home, &desktop, &live, now);
+        let mut changed = false;
+        if !graph.same(&self.graph) {
+            (self.graph, changed) = (Arc::new(graph), true);
+        }
+        // The usage also says how far the reading is, so it is made again when that moves and not only when a reply
+        // is counted: a reading can end on transcripts that count none, and would never be said to be over.
+        let made_of = Some((self.viz.usage.version, self.viz.scanned, self.viz.ready));
+        if self.usage_of != made_of {
+            (self.usage, self.usage_of, changed) = (Arc::new(self.viz.usage_view()), made_of, true);
+        }
+        changed
+    }
+}
+
 /// Builds the map again and again from the files under `home`: in quick steps while the history is first read, then
-/// every 2 s. `send` gets each map with the latest usage, and returns false to stop. With a `cache` file, what was
-/// read is kept there and the next call starts from it.
+/// every 2 s. `send` gets each map that shows something new, with the latest usage, and returns false to stop. With a
+/// `cache` file, what was read is kept there and the next call starts from it.
 pub fn follow(home: &Path, cache: Option<&Path>, mut send: impl FnMut(Arc<Graph>, Arc<UsageView>) -> bool) {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-    let (mut store, mut viz) = (DesktopStore::default(), cache.map_or_else(Visualizer::default, Visualizer::restore));
+    let mut f = Follower::new(cache.map_or_else(Visualizer::default, Visualizer::restore));
     // What the file on disk holds, as bytes of transcripts read, and when it was last written.
-    let (mut kept, mut kept_at) = (viz.transcripts.read_bytes(), Instant::now() - SAVE_EVERY);
+    let (mut kept, mut kept_at) = (f.viz.transcripts.read_bytes(), Instant::now() - SAVE_EVERY);
     let mut worktrees = sessions::worktrees_known();
-    let mut sys = System::new().expect("sysinfo supports this OS");
-    // The usage last sent, and what it was made from: the replies counted and how far the reading was.
-    let (mut usage, mut usage_of) = (Arc::new(UsageView::default()), None);
     loop {
         if READ_AGAIN.swap(false, Ordering::Relaxed) {
             if let Some(path) = cache {
                 fs::remove_file(path).ok();
             }
-            (viz, kept, kept_at, usage_of) = (Visualizer::default(), 0, Instant::now() - SAVE_EVERY, None);
+            (f.viz, f.usage_of, kept, kept_at) = (Visualizer::default(), None, 0, Instant::now() - SAVE_EVERY);
         }
-        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-        let live: HashSet<u32> = sys.processes().keys().map(|p| p.as_u32()).collect();
-        let desktop = store.refresh(home);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        let graph = viz.build(home, &desktop, &live, now);
-        // The usage also says how far the reading is, so it is made again when that moves and not only when a reply
-        // is counted: a reading can end on transcripts that count none, and would never be said to be over.
-        let made_of = Some((viz.usage.version, viz.scanned, viz.ready));
-        if usage_of != made_of {
-            (usage, usage_of) = (Arc::new(viz.usage_view()), made_of);
-        }
-        if !send(Arc::new(graph), usage.clone()) {
+        let asked = SEND_AGAIN.swap(false, Ordering::Relaxed);
+        let changed = f.step(home);
+        if (changed || asked) && !send(f.graph.clone(), f.usage.clone()) {
             break;
         }
         // A worktree git just named is saved at once: it can be deleted before the next launch.
         let known = sessions::worktrees_known();
         if let Some(path) = cache
-            && viz.ready
-            && (known != worktrees || (kept_at.elapsed() >= SAVE_EVERY && viz.transcripts.read_bytes() != kept))
+            && f.viz.ready
+            && (known != worktrees || (kept_at.elapsed() >= SAVE_EVERY && f.viz.transcripts.read_bytes() != kept))
         {
-            viz.save(path);
-            (kept, kept_at, worktrees) = (viz.transcripts.read_bytes(), Instant::now(), known);
+            f.viz.save(path);
+            (kept, kept_at, worktrees) = (f.viz.transcripts.read_bytes(), Instant::now(), known);
         }
-        std::thread::sleep(if usage.ready { Duration::from_secs(2) } else { Duration::from_millis(16) });
+        std::thread::sleep(if f.usage.ready { Duration::from_secs(2) } else { Duration::from_millis(16) });
     }
 }
 
@@ -1050,6 +1125,52 @@ mod tests {
         fs::remove_dir_all(&home).ok();
     }
 
+    /// The desktop file and the live registry both name an open desktop session's transcript: it is read once.
+    #[test]
+    fn a_transcript_named_twice_counts_once() {
+        let home = std::env::temp_dir().join(format!("asterism-twice-test-{}", std::process::id()));
+        let (dir, live) = (home.join(".claude/projects/-srv-api"), home.join(".claude/sessions"));
+        fs::create_dir_all(&live).unwrap();
+        let reply = |id: &str, out: u64| {
+            serde_json::json!({ "type": "assistant", "timestamp": "2026-11-08T10:01:00Z",
+                "message": { "id": id, "model": "claude-opus-5-5", "usage": { "output_tokens": out }, "content": [{ "type": "text", "text": "Done" }] } })
+            .to_string()
+                + "\n"
+        };
+        for c in ["open", "closed", "term"] {
+            let agents = dir.join(c).join("subagents");
+            fs::create_dir_all(&agents).unwrap();
+            fs::write(dir.join(format!("{c}.jsonl")), reply(&format!("msg_{c}"), 100)).unwrap();
+            fs::write(agents.join(format!("agent-{c}.jsonl")), reply(&format!("msg_{c}_agent"), 7)).unwrap();
+            fs::write(agents.join(format!("agent-{c}.meta.json")), "{}").unwrap();
+        }
+        let entry = |pid: u32, session: &str, host: Option<&str>| {
+            let r = serde_json::json!({ "pid": pid, "sessionId": session, "cwd": "/srv/api", "hostSessionId": host });
+            fs::write(live.join(format!("{pid}.json")), r.to_string()).unwrap();
+        };
+        entry(7, "open", Some("local_open"));
+        entry(8, "term", None);
+        let session = |id: &str, cli: &str, prior: &[&str]| DesktopSession {
+            id: id.into(),
+            cli: Some(cli.into()),
+            prior_cli: prior.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        };
+        let desktop = [session("local_open", "open", &["open"]), session("local_closed", "closed", &[])];
+
+        let mut viz = Visualizer::default();
+        let live = HashSet::from([7, 8]);
+        viz.build(&home, &desktop, &live, 1_800_000_000_000); // the first build reads the files
+        let g = viz.build(&home, &desktop, &live, 1_800_000_000_000);
+        for (id, agent) in [("local_open", "agent:open"), ("local_closed", "agent:closed"), ("cli:term", "agent:term")] {
+            let n = g.nodes.iter().find(|n| n.id == id).unwrap();
+            assert_eq!(n.tok.map(|t| (t.o, t.t)), Some((107, 107)), "{id}");
+            let edges = g.edges.iter().filter(|e| e.kind == EdgeKind::Agent && e.from == id && e.to == agent).count();
+            assert_eq!(edges, 1, "{id}");
+        }
+        fs::remove_dir_all(&home).ok();
+    }
+
     /// A reading whose last transcript counts no reply is still said to be over: the usage sent says how far the
     /// reading is, whether or not a reply was counted since the one before.
     #[test]
@@ -1073,6 +1194,46 @@ mod tests {
         });
         assert!(last.ready, "after {sent} sends the reading is at {} of {} transcripts", last.scanned, last.total);
         assert_eq!((last.scanned, last.total, last.read_bytes), (2, 2, last.total_bytes));
+        fs::remove_dir_all(&home).ok();
+    }
+
+    /// Once the history is read, builds over files that did not change send one map. A subagent's meta file is read
+    /// again when it changed and only then, and a new session is on the next map, the reading still being over.
+    #[test]
+    fn a_map_is_sent_when_something_changed() {
+        let home = std::env::temp_dir().join(format!("asterism-sent-test-{}", std::process::id()));
+        let dir = home.join(".claude/projects/-srv-api");
+        fs::create_dir_all(dir.join("aaa/subagents")).unwrap();
+        let reply = r#"{"type":"assistant","timestamp":"2026-11-08T10:01:00Z","message":{"content":[{"type":"text","text":"Done"}]}}"#;
+        fs::write(dir.join("aaa.jsonl"), format!("{reply}\n")).unwrap();
+        fs::write(dir.join("aaa/subagents/agent-a1.jsonl"), format!("{reply}\n")).unwrap();
+        let meta = dir.join("aaa/subagents/agent-a1.meta.json");
+        let says = |title: &str| fs::write(&meta, serde_json::json!({ "agentType": "Explore", "description": title }).to_string()).unwrap();
+        says("Look");
+        let mut f = Follower::new(Visualizer::default());
+        let agent = |f: &Follower| f.graph.nodes.iter().find(|n| n.kind == NodeKind::Agent).map(|n| n.title.clone());
+        assert!(f.step(&home), "the reading is over");
+        assert!(f.step(&home), "the map has what was read");
+        assert_eq!(agent(&f).as_deref(), Some("Look"));
+
+        assert_eq!([f.step(&home), f.step(&home)], [false, false], "nothing changed");
+        // As the file system tells it, this is the same file: it is not opened.
+        let date = fs::metadata(&meta).unwrap().modified().unwrap();
+        says("Loot");
+        fs::File::options().write(true).open(&meta).unwrap().set_modified(date).unwrap();
+        assert!(!f.step(&home));
+        says("Look for the callers");
+        assert!(f.step(&home));
+        assert_eq!(agent(&f).as_deref(), Some("Look for the callers"));
+
+        fs::write(dir.join("bbb.jsonl"), format!("{reply}\n")).unwrap();
+        assert!(f.step(&home));
+        assert!(f.graph.nodes.iter().any(|n| n.id == "cli:bbb") && f.usage.ready);
+        // A subagent whose files are gone leaves the map.
+        fs::remove_dir_all(dir.join("aaa/subagents")).unwrap();
+        assert!(f.step(&home));
+        assert_eq!(agent(&f), None);
+        assert!(!f.step(&home));
         fs::remove_dir_all(&home).ok();
     }
 
@@ -1151,6 +1312,10 @@ mod tests {
         let (mut maps, mut last) = (0, Arc::new(Graph::default()));
         follow(&home, Some(&cache), |g, _| {
             (maps, last) = (maps + 1, g);
+            if maps == 2 {
+                // A third map only comes for something new.
+                fs::write(dir.join("bbb.jsonl"), format!("{reply}\n")).unwrap();
+            }
             maps < 3
         });
         assert_eq!(last.nodes[0].worktree.as_deref(), worktree.to_str());
