@@ -187,6 +187,12 @@ fn jitter(id: &str) -> (f32, f32) {
     (((v & 0xffff) as f32 / 65535.0 - 0.5) * 60.0, (((v >> 16) & 0xffff) as f32 / 65535.0 - 0.5) * 60.0)
 }
 
+/// Where the halos are in their breath, from 0 to 1, once every 1.8 seconds. The time is wrapped while still an
+/// integer: an `f32` as large as the time since 1970 only moves every 131 seconds.
+fn breath(now_ms: u64) -> f32 {
+    ((now_ms % 1800) as f32 / 1800.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5
+}
+
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     Rgba { r: a.r * t + b.r * (1.0 - t), g: a.g * t + b.g * (1.0 - t), b: a.b * t + b.b * (1.0 - t), a: 1.0 }
 }
@@ -1139,7 +1145,6 @@ impl Render for MapView {
         let dim = |b: usize| near.as_ref().is_some_and(|n| !n.contains(&b));
         let far = k < 0.55 && self.shown.nodes.len() > 150;
         let now = now_ms();
-        let t = Instant::now();
         let mut scene = Scene::default();
 
         let focus_link = |a: usize, b: usize| focus.is_some_and(|f| f == a || f == b);
@@ -1193,7 +1198,7 @@ impl Render for MapView {
         }
 
         // Bubbles, then their titles: a title never covers another, the most important stays.
-        let breath = (t.elapsed().as_secs_f32() + now as f32 / 1000.0 * std::f32::consts::TAU / 1.8).sin() * 0.5 + 0.5;
+        let breath = breath(now);
         let mut order: Vec<(usize, f32)> = Vec::new();
         for b in (0..self.shown.nodes.len()).rev() {
             if far && self.shown.nodes[b].kind == NodeKind::Agent && !near.as_ref().is_some_and(|s| s.contains(&b)) {
@@ -1501,7 +1506,7 @@ fn legend_items() -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bounds, Grid, LAYOUT_FILE, Pixels, Places, Point, on_screen, point, px, reach, size, write_places};
+    use super::{Bounds, Grid, LAYOUT_FILE, Pixels, Places, Point, breath, on_screen, point, px, reach, size, write_places};
     use std::sync::Mutex;
 
     fn at(x: f32, y: f32) -> Point<Pixels> {
@@ -1540,6 +1545,18 @@ mod tests {
             found += usize::from(all);
         }
         assert!(found > 30 && found < 270, "{found}: both answers should come up");
+    }
+
+    #[test]
+    fn halos_breathe_at_a_present_day_time() {
+        let now = 1_800_000_000_000;
+        // One redraw to the next, over one breath.
+        let steps: Vec<f32> = (0..22).map(|i| breath(now + i * 83)).collect();
+        assert!(steps.windows(2).all(|w| w[0] != w[1]), "{steps:?}");
+        let all: Vec<f32> = (0..=1800).map(|ms| breath(now + ms)).collect();
+        assert!(all.iter().any(|&b| b < 0.001) && all.iter().any(|&b| b > 0.999), "the whole range");
+        assert!(all.windows(2).all(|w| (w[0] - w[1]).abs() < 0.002), "no jump, where it wraps included");
+        assert!((0..1800).all(|ms| breath(now + ms) == breath(now + ms + 1800)));
     }
 
     #[test]
