@@ -7,7 +7,8 @@ pub struct Body {
     pub y: f32,
     pub vx: f32,
     pub vy: f32,
-    /// Held in place (a restored position while newcomers settle).
+    /// Held in place (a restored position while newcomers settle): it takes no velocity, and still pushes and pulls the
+    /// others.
     pub pinned: bool,
     /// Collision radius.
     pub r: f32,
@@ -17,6 +18,14 @@ pub struct Body {
     pub anchor_pull: f32,
     /// Drifts to the outer ring instead of an anchor.
     pub ring: bool,
+}
+
+impl Body {
+    fn push(&mut self, vx: f32, vy: f32) {
+        if !self.pinned {
+            (self.vx, self.vy) = (self.vx + vx, self.vy + vy);
+        }
+    }
 }
 
 pub struct Link {
@@ -81,7 +90,7 @@ impl Sim {
         self.pull(alpha);
         self.collide();
         let ring = self.ring_r;
-        for b in &mut self.bodies {
+        for b in self.bodies.iter_mut().filter(|b| !b.pinned) {
             if b.ring {
                 let r = (b.x * b.x + b.y * b.y).sqrt().max(1e-3);
                 let k = (ring - r) * RING_PULL * alpha / r;
@@ -90,14 +99,10 @@ impl Sim {
                 b.vx += (b.anchor.0 - b.x) * b.anchor_pull * alpha;
                 b.vy += (b.anchor.1 - b.y) * b.anchor_pull * alpha;
             }
-            if b.pinned {
-                (b.vx, b.vy) = (0.0, 0.0);
-            } else {
-                b.vx *= VELOCITY_KEEP;
-                b.vy *= VELOCITY_KEEP;
-                b.x += b.vx;
-                b.y += b.vy;
-            }
+            b.vx *= VELOCITY_KEEP;
+            b.vy *= VELOCITY_KEEP;
+            b.x += b.vx;
+            b.y += b.vy;
         }
     }
 
@@ -165,6 +170,9 @@ impl Sim {
         let q = self.tree();
         let mut stack = Vec::new();
         for i in 0..self.bodies.len() {
+            if self.bodies[i].pinned {
+                continue;
+            }
             let (x, y) = (self.bodies[i].x, self.bodies[i].y);
             let (mut vx, mut vy) = (0.0, 0.0);
             stack.clear();
@@ -219,15 +227,16 @@ impl Sim {
         }
         for l in &self.links {
             let (s, t) = (&self.bodies[l.s], &self.bodies[l.t]);
+            if s.pinned && t.pinned {
+                continue;
+            }
             let (mut x, mut y) = (t.x + t.vx - s.x - s.vx, t.y + t.vy - s.y - s.vy);
             let d = (x * x + y * y).sqrt().max(1e-3);
             let k = (d - l.distance) / d * alpha * l.strength;
             (x, y) = (x * k, y * k);
             let bias = count[l.s] as f32 / (count[l.s] + count[l.t]).max(1) as f32;
-            let t = &mut self.bodies[l.t];
-            (t.vx, t.vy) = (t.vx - x * bias, t.vy - y * bias);
-            let s = &mut self.bodies[l.s];
-            (s.vx, s.vy) = (s.vx + x * (1.0 - bias), s.vy + y * (1.0 - bias));
+            self.bodies[l.t].push(-x * bias, -y * bias);
+            self.bodies[l.s].push(x * (1.0 - bias), y * (1.0 - bias));
         }
     }
 
@@ -245,6 +254,9 @@ impl Sim {
                 if xj - xi > bi.r + max_r {
                     break;
                 }
+                if bi.pinned && bj.pinned {
+                    continue;
+                }
                 let r = bi.r + bj.r;
                 let (dx, dy) = (xi - xj, yi - yj);
                 let l2 = dx * dx + dy * dy;
@@ -256,10 +268,8 @@ impl Sim {
                 let (ri2, rj2) = (bi.r * bi.r, bj.r * bj.r);
                 let share = rj2 / (ri2 + rj2);
                 let (px, py) = (dx * k, dy * k);
-                let bi = &mut self.bodies[i];
-                (bi.vx, bi.vy) = (bi.vx + px * share, bi.vy + py * share);
-                let bj = &mut self.bodies[j];
-                (bj.vx, bj.vy) = (bj.vx - px * (1.0 - share), bj.vy - py * (1.0 - share));
+                self.bodies[i].push(px * share, py * share);
+                self.bodies[j].push(-px * (1.0 - share), -py * (1.0 - share));
             }
         }
     }
@@ -326,6 +336,27 @@ mod tests {
                     assert!((a.x - b.x).hypot(a.y - b.y) > 2.0 * R, "{steps:?}: two bubbles of the ring overlap");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pinned_bodies_hold_still_and_push_newcomers_away() {
+        // A settled block of 25, 30 apart, and two newcomers in its middle, one of them linked to a pinned body.
+        let mut bodies: Vec<Body> =
+            (0..25).map(|i| Body { pinned: true, anchor_pull: 0.045, ..body((i % 5) as f32 * 30.0, (i / 5) as f32 * 30.0) }).collect();
+        bodies[3].ring = true;
+        bodies.extend([body(61.0, 62.0), body(58.0, 59.0)]);
+        let links = vec![Link { s: 12, t: 25, distance: 85.0, strength: 0.45 }, Link { s: 0, t: 1, distance: 85.0, strength: 0.45 }];
+        let mut sim = Sim { bodies, links, alpha: 0.35, ring_r: 300.0 };
+        while sim.running() {
+            sim.tick();
+        }
+        for (i, b) in sim.bodies[..25].iter().enumerate() {
+            assert_eq!((b.x, b.y), ((i % 5) as f32 * 30.0, (i / 5) as f32 * 30.0), "pinned body {i} moved");
+        }
+        for n in &sim.bodies[25..] {
+            let nearest = sim.bodies[..25].iter().map(|b| (b.x - n.x).hypot(b.y - n.y)).fold(f32::MAX, f32::min);
+            assert!(nearest > 15.0, "a newcomer still covers a pinned body, {nearest} away");
         }
     }
 }

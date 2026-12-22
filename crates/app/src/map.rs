@@ -21,8 +21,9 @@ use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,12 @@ pub const LAYOUT_FILE: &str = "positions-by-range-3.json";
 const COMET: Duration = Duration::from_millis(1300);
 const RIPPLE: Duration = Duration::from_millis(1000);
 
+/// Where each session was last laid out, per range.
+type Places = HashMap<String, HashMap<String, (f32, f32)>>;
+
+/// How long the places wait to be written, with all that settle in the meantime: one write each time at most.
+const SAVE_AFTER: Duration = Duration::from_secs(3);
+
 pub struct MapView {
     graph: Option<Arc<Graph>>,
     filters: Filters,
@@ -79,7 +86,13 @@ pub struct MapView {
     signature: u64,
     /// Where each session was last laid out, per range: each range keeps its own picture.
     saved: HashMap<String, (f32, f32)>,
-    saved_by_range: HashMap<String, HashMap<String, (f32, f32)>>,
+    saved_by_range: Arc<Places>,
+    /// How many times the layout settled: the version of the places, to write each one once.
+    settled: u64,
+    /// The version last written, held while one is being written.
+    written: Arc<Mutex<u64>>,
+    /// A write is coming, and takes what settles until then.
+    save_waits: bool,
     range_key: String,
     first_layout: bool,
     k: f32,
@@ -99,7 +112,14 @@ pub struct MapView {
     comets: Vec<Comet>,
     seen: HashSet<String>,
     _breath: Task<()>,
+    /// A bubble on screen has a halo.
+    breathing: bool,
     fades: glide::Fades,
+    /// The last frame had a focus, or something still fading.
+    dimmed: bool,
+    title_fades: glide::Fades,
+    /// The titles as last placed, and what for. None: the bubbles changed since.
+    placed: Option<(TitlesFor, Rc<Vec<Label>>)>,
     titles_seg: Seg,
     /// The legend is unfolded; in a narrow window it starts folded, and its own choice lasts until the app quits.
     legend_open: bool,
@@ -116,6 +136,16 @@ pub struct MapView {
 }
 
 impl EventEmitter<MapEvent> for MapView {}
+
+/// What the places of the titles depend on, besides the bubbles.
+#[derive(Clone, Copy, PartialEq)]
+struct TitlesFor {
+    view: Size<Pixels>,
+    zoom: (f32, f32, f32),
+    focus: Option<usize>,
+    selected: Option<usize>,
+    titles: Titles,
+}
 
 /// A wheel zoom on its way.
 #[derive(Clone, Copy)]
@@ -170,14 +200,14 @@ impl MapView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let saved_by_range = std::fs::read(settings::data_dir().join(LAYOUT_FILE))
             .ok()
-            .and_then(|b| serde_json::from_slice::<HashMap<String, HashMap<String, (f32, f32)>>>(&b).ok())
+            .and_then(|b| serde_json::from_slice::<Places>(&b).ok())
             .unwrap_or_default();
         // Working sessions breathe; a gentle 12 frames per second is enough and costs little.
         let breath = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(83)).await;
                 let alive = this.update(cx, |m, cx| {
-                    if m.active && m.any_working() {
+                    if m.active && m.breathing {
                         cx.notify();
                     }
                 });
@@ -186,6 +216,13 @@ impl MapView {
                 }
             }
         });
+        // Quitting from a menu keeps the view; closing the window drops it before the app quits.
+        cx.on_app_quit(|m, _| {
+            m.write_places()();
+            async {}
+        })
+        .detach();
+        cx.on_release(|m, _| m.write_places()()).detach();
         MapView {
             graph: None,
             filters: Filters::default(),
@@ -200,7 +237,10 @@ impl MapView {
             quiet: Vec::new(),
             signature: 0,
             saved: HashMap::new(),
-            saved_by_range,
+            saved_by_range: Arc::new(saved_by_range),
+            settled: 0,
+            written: Arc::default(),
+            save_waits: false,
             range_key: String::new(),
             first_layout: true,
             k: 1.0,
@@ -229,7 +269,11 @@ impl MapView {
             comets: Vec::new(),
             seen: HashSet::new(),
             _breath: breath,
+            breathing: false,
             fades: glide::Fades::default(),
+            dimmed: false,
+            title_fades: glide::Fades::default(),
+            placed: None,
             titles_seg: Seg::default(),
             legend_open: cx.global::<Settings>().legend,
             legend_narrow_open: false,
@@ -248,15 +292,11 @@ impl MapView {
         self.graph.is_some() && !self.sim.running() && !self.fit_pending
     }
 
-    fn any_working(&self) -> bool {
-        self.shown.nodes.iter().any(|n| state::working(n) || (n.kind == NodeKind::Agent && n.live))
-    }
-
     pub fn set_graph(&mut self, graph: Arc<Graph>, filters: &Filters, cx: &mut Context<Self>) {
         // Data that comes while the tab is hidden waits for it to open: its messages have landed by then.
         let first = self.graph.is_none() || !self.active;
         if std::mem::take(&mut self.forget) {
-            (self.saved, self.saved_by_range) = (HashMap::new(), HashMap::new());
+            (self.saved, self.saved_by_range) = (HashMap::new(), Arc::default());
             (self.shown, self.sim.bodies, self.newcomers) = (Bubbles::default(), Vec::new(), HashSet::new());
             (self.first_layout, self.fit_pending) = (true, true);
         }
@@ -275,7 +315,7 @@ impl MapView {
         if range_key != self.range_key {
             let previous = std::mem::take(&mut self.saved);
             if !self.range_key.is_empty() {
-                self.saved_by_range.insert(std::mem::take(&mut self.range_key), previous);
+                Arc::make_mut(&mut self.saved_by_range).insert(std::mem::take(&mut self.range_key), previous);
             }
             self.saved = self.saved_by_range.get(&range_key).cloned().unwrap_or_default();
             self.range_key = range_key;
@@ -307,6 +347,7 @@ impl MapView {
 
     fn relayout(&mut self) {
         let Some(g) = self.graph.clone() else { return };
+        self.placed = None;
         let v = state::visible(&g, &self.filters, now_ms());
         let shown = Bubbles::new(&g, &v, self.filters.grouped, &self.unfolded);
         let nodes = &shown.nodes;
@@ -493,7 +534,7 @@ impl MapView {
         }
     }
 
-    fn settle(&mut self) {
+    fn settle(&mut self, cx: &mut Context<Self>) {
         for b in &mut self.sim.bodies {
             b.pinned = false;
         }
@@ -505,13 +546,27 @@ impl MapView {
         let ids: HashSet<Cow<str>> =
             g.nodes.iter().flat_map(|n| [Some(Cow::from(&n.id)), bubbles::work_of(n).map(Cow::from)]).flatten().collect();
         self.saved.retain(|id, _| ids.contains(id.as_str()));
-        self.saved_by_range.insert(self.range_key.clone(), self.saved.clone());
-        let dir = settings::data_dir();
-        if std::fs::create_dir_all(&dir).is_ok()
-            && let Ok(json) = serde_json::to_vec(&self.saved_by_range)
-        {
-            std::fs::write(dir.join(LAYOUT_FILE), json).ok();
+        Arc::make_mut(&mut self.saved_by_range).insert(self.range_key.clone(), self.saved.clone());
+        self.settled += 1;
+        if !std::mem::replace(&mut self.save_waits, true) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SAVE_AFTER).await;
+                let write = this.update(cx, |m, _| {
+                    m.save_waits = false;
+                    m.write_places()
+                });
+                if let Ok(write) = write {
+                    cx.background_executor().spawn(async move { write() }).await;
+                }
+            })
+            .detach();
         }
+    }
+
+    /// Writes the places as they are now, on the thread that calls it.
+    fn write_places(&self) -> impl FnOnce() + Send + use<> {
+        let (written, version, places) = (self.written.clone(), self.settled, self.saved_by_range.clone());
+        move || write_places(&written, version, &places, &settings::data_dir())
     }
 
     fn do_fit(&mut self) {
@@ -601,11 +656,75 @@ impl MapView {
         self.selected.as_ref().and_then(|s| self.shown.of.get(s).copied())
     }
 
+    /// A bubble's middle on the canvas.
+    fn at(&self, b: usize) -> Point<Pixels> {
+        point(px(self.tx + self.sim.bodies[b].x * self.k), px(self.ty + self.sim.bodies[b].y * self.k))
+    }
+
+    /// The most important bubbles are drawn over the others, and their titles placed first.
+    fn prio(&self, b: usize, selected: Option<usize>) -> u32 {
+        let n = &self.shown.nodes[b];
+        (Some(b) == selected) as u32 * 1_000_000 + state::working(n) as u32 * 100_000 + n.live as u32 * 10_000 + self.subagents[b]
+    }
+
     fn color(&self, n: &Node) -> Rgba {
         match n.kind {
             NodeKind::Remote | NodeKind::Ghost => rgb(0xb8b9c6),
             _ => self.colors.get(&n.project).copied().unwrap_or(rgb(0x93c5fd)),
         }
+    }
+}
+
+/// Writes this version of the places, unless it or a later one was: on quitting, one may still be on its way.
+fn write_places(written: &Mutex<u64>, version: u64, places: &Places, dir: &Path) {
+    let mut written = written.lock().unwrap_or_else(PoisonError::into_inner);
+    if version <= *written {
+        return;
+    }
+    *written = version;
+    if std::fs::create_dir_all(dir).is_ok()
+        && let Ok(json) = serde_json::to_vec(places)
+    {
+        std::fs::write(dir.join(LAYOUT_FILE), json).ok();
+    }
+}
+
+/// Whether the box around `points`, grown by `dx` and `dy` on each side, shows on a canvas of size `view`.
+fn on_screen(view: Size<Pixels>, dx: f32, dy: f32, points: &[Point<Pixels>]) -> bool {
+    let lo = points.iter().fold(points[0], |a, p| a.min(p));
+    let hi = points.iter().fold(points[0], |a, p| a.max(p));
+    let (dx, dy) = (px(dx), px(dy));
+    hi.x + dx > px(0.0) && lo.x - dx < view.width && hi.y + dy > px(0.0) && lo.y - dy < view.height
+}
+
+/// How far from its middle a bubble of radius `r` (in pixels) is drawn: its halo, its dot and its badge included.
+fn reach(r: f32, k: f32) -> f32 {
+    r * 1.25 + 13.0 * k.max(1.0)
+}
+
+/// A box and the bubble it belongs to.
+type Boxed = (usize, Bounds<Pixels>);
+
+/// Boxes by the cells they touch: a box is compared only with those around it.
+#[derive(Default)]
+struct Grid(HashMap<(i32, i32), Vec<Boxed>>);
+
+impl Grid {
+    fn cells(rect: &Bounds<Pixels>) -> impl Iterator<Item = (i32, i32)> + use<> {
+        let cell = |p: Pixels| (f32::from(p) / 64.0).floor() as i32;
+        let (x0, x1, y0, y1) = (cell(rect.left()), cell(rect.right()), cell(rect.top()), cell(rect.bottom()));
+        (x0..=x1).flat_map(move |x| (y0..=y1).map(move |y| (x, y)))
+    }
+
+    fn add(&mut self, b: usize, rect: Bounds<Pixels>) {
+        for cell in Self::cells(&rect) {
+            self.0.entry(cell).or_default().push((b, rect));
+        }
+    }
+
+    /// Whether `rect` covers a box, one of the bubble `own` aside.
+    fn covers(&self, rect: &Bounds<Pixels>, own: Option<usize>) -> bool {
+        Self::cells(rect).any(|c| self.0.get(&c).is_some_and(|boxes| boxes.iter().any(|(b, r)| Some(*b) != own && r.intersects(rect))))
     }
 }
 
@@ -617,7 +736,7 @@ struct Scene {
     circles: Vec<Circle>,
     /// How many sessions each group holds, on its bubble.
     counts: Vec<Label>,
-    labels: Vec<Label>,
+    labels: Rc<Vec<Label>>,
     comets: Vec<CometHead>,
     ripples: Vec<Ripple>,
     /// Sessions not on this computer: a small disc with where they run.
@@ -755,7 +874,7 @@ fn paint(scene: Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App
         let b = Bounds::new(point(c.x - px(4.5), c.y - px(4.5)), size(px(9.0), px(9.0)));
         window.paint_quad(quad(b, px(4.5), rgb(0xffffff), px(2.0), *color, BorderStyle::Solid));
     }
-    for Label { at: p, text, size: font_size, color, centered: center, weight } in scene.counts.into_iter().chain(scene.labels) {
+    for &Label { at: p, ref text, size: font_size, color, centered: center, weight } in scene.counts.iter().chain(scene.labels.iter()) {
         let font = Font { weight, ..window.text_style().font() };
         let run = |c: Rgba| TextRun {
             len: text.len(),
@@ -826,6 +945,147 @@ impl MapView {
             frame.rounded(px(10.0)).child(button("legend-unfold", IconName::Shapes, t!("map.legend.title")).size(px(30.0)))
         }
     }
+
+    /// Places the titles, the most important first: one never covers another. Then the project names, where nothing is.
+    fn place_titles(&mut self, near: Option<&HashSet<usize>>, selected: Option<usize>, far: bool, window: &Window) -> Vec<Label> {
+        let (k, view) = (self.k, window.viewport_size());
+        let dim = |b: usize| near.is_some_and(|n| !n.contains(&b));
+        let font_px = 10.5 * k.max(1.0);
+        let h = font_px * 1.25;
+        let mut fades = std::mem::take(&mut self.title_fades);
+        fades.begin();
+        // Around the screen, the titles that show in part and those next to them: these take their places too.
+        let shows = |b: usize| on_screen(view, 28.0 * font_px, self.radius[b] * k + 3.0 + 4.0 * h, &[self.at(b)]);
+        let mut labels: Vec<Label> = Vec::new();
+        let mut kept = Grid::default();
+        #[cfg(feature = "snapshot")]
+        let mut spots: HashMap<usize, bool> = HashMap::new();
+        let mut cores = Grid::default();
+        let mut order: Vec<(usize, f32)> = Vec::new();
+        for b in 0..self.shown.nodes.len() {
+            let n = &self.shown.nodes[b];
+            if n.kind == NodeKind::Agent {
+                continue;
+            }
+            let in_focus = near.is_some_and(|s| s.contains(&b));
+            let wanted = match self.titles {
+                Titles::Hover => in_focus,
+                Titles::Open => n.live || in_focus,
+                Titles::All => (!self.quiet[b] || in_focus) && (!far || n.live || in_focus),
+            };
+            // Asked off screen too: a title that comes into view is not a new one.
+            let shown = fades.get(self.hashes[b] ^ 0xd, if wanted && !dim(b) { 1.0 } else { 0.0 }, 0.0);
+            if !shows(b) {
+                continue;
+            }
+            let (c, r) = (self.at(b), self.radius[b] * k);
+            cores.add(b, Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(r * 2.0), px(r * 2.0))));
+            if shown >= 0.01 {
+                order.push((b, shown));
+            }
+        }
+        order.sort_by_cached_key(|&(b, _)| Reverse(self.prio(b, selected)));
+        for (b, shown) in order {
+            let n = &self.shown.nodes[b];
+            let in_focus = near.is_some_and(|s| s.contains(&b));
+            let title: SharedString = clip(&n.title, 34).into();
+            let width = f32::from(
+                window
+                    .text_system()
+                    .shape_line(
+                        title.clone(),
+                        px(font_px),
+                        &[TextRun {
+                            len: title.len(),
+                            font: window.text_style().font(),
+                            color: Hsla::default(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    )
+                    .width(),
+            );
+            let (c, r) = (self.at(b), self.radius[b] * k);
+            let place = |above: bool| {
+                let y = if above { c.y - px(r + 3.0 + h) } else { c.y + px(r + 3.0) };
+                Bounds::new(point(c.x - px(width / 2.0), y), size(px(width), px(h)))
+            };
+            let soft = n.live || Some(b) == selected;
+            let free =
+                |rect: &Bounds<Pixels>, ignore_cores: bool| !kept.covers(rect, None) && (ignore_cores || !cores.covers(rect, Some(b)));
+            let spot = [(false, false), (true, false), (false, true), (true, true)]
+                .into_iter()
+                .filter(|(_, ignore)| !ignore || soft || in_focus)
+                .map(|(above, ignore)| (place(above), ignore))
+                .find(|(rect, ignore)| free(rect, *ignore));
+            let Some((rect, _)) = spot else { continue };
+            kept.add(b, rect);
+            #[cfg(feature = "snapshot")]
+            spots.insert(b, rect.origin.y < c.y);
+            let color = alpha(if n.live { rgb(0xffffff) } else { rgb(0xcfd0dc) }, shown);
+            labels.push(Label {
+                at: point(c.x, rect.origin.y),
+                text: title,
+                size: font_px,
+                color,
+                centered: true,
+                weight: if n.live { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM },
+            });
+            if in_focus && let Some(m) = n.now.as_ref().filter(|_| state::working(n)) {
+                let line: SharedString = clip(&format!("⟳ {} · {}", state::tool_name(&m.tool), m.detail), 44).into();
+                labels.push(Label {
+                    at: point(c.x, rect.origin.y + px(h)),
+                    text: line,
+                    size: font_px * 0.95,
+                    color: alpha(amber(), shown),
+                    centered: true,
+                    weight: FontWeight::NORMAL,
+                });
+            }
+            if far && self.subagents[b] > 0 {
+                labels.push(Label {
+                    at: point(c.x + px(r + 5.0), c.y - px(h / 2.0)),
+                    text: format!("+{}", self.subagents[b]).into(),
+                    size: font_px * 0.95,
+                    color: muted(),
+                    centered: false,
+                    weight: FontWeight::SEMIBOLD,
+                });
+            }
+        }
+        #[cfg(feature = "snapshot")]
+        {
+            let moved = spots.iter().filter(|(b, up)| self.spots.get(b) != Some(up)).count()
+                + self.spots.keys().filter(|b| !spots.contains_key(b)).count();
+            glide::trace("titles", spots.len() as f32);
+            glide::trace("titles_moved", moved as f32);
+            self.spots = spots;
+        }
+        // Project names, faint, behind everything: only where no title or bubble is.
+        let mut seen = HashSet::new();
+        for b in 0..self.shown.nodes.len() {
+            let n = &self.shown.nodes[b];
+            if !state::is_session(n) || !seen.insert(n.project.as_str()) || self.sim.bodies[b].ring {
+                continue;
+            }
+            let (ax, ay) = self.sim.bodies[b].anchor;
+            let p = point(px(self.tx + ax * k), px(self.ty + ay * k - 60.0 * k.max(0.5)));
+            if !on_screen(view, n.project.len() as f32 * 9.0, 20.0, &[p]) {
+                continue;
+            }
+            let text: SharedString = n.project.to_uppercase().into();
+            let rect = Bounds::new(point(p.x - px(text.len() as f32 * 4.5), p.y), size(px(text.len() as f32 * 9.0), px(14.0)));
+            if !kept.covers(&rect, None) && !cores.covers(&rect, None) {
+                let size = 11.0 * k.clamp(1.0, 1.4);
+                labels.insert(0, Label { at: p, text, size, color: faint(), centered: true, weight: FontWeight::SEMIBOLD });
+            }
+        }
+        fades.end();
+        self.title_fades = fades;
+        labels
+    }
 }
 
 impl Render for MapView {
@@ -846,10 +1106,11 @@ impl Render for MapView {
         glide::trace("zoom", self.k);
         if self.sim.running() {
             self.sim.tick();
+            self.placed = None;
             if self.sim.running() {
                 crate::glide::again(window, cx);
             } else {
-                self.settle();
+                self.settle(cx);
             }
         }
         if self.fit_pending && (!self.sim.running() || self.sim.alpha < 0.5) {
@@ -869,8 +1130,9 @@ impl Render for MapView {
                 .child(t!("map.loading").to_string());
         }
 
-        let (k, tx, ty) = (self.k, self.tx, self.ty);
-        let at = |b: usize| point(px(tx + self.sim.bodies[b].x * k), px(ty + self.sim.bodies[b].y * k));
+        let k = self.k;
+        // The canvas is a part of the window, whose size is known before the canvas is laid out again.
+        let view = window.viewport_size();
         let selected = self.selected_bubble();
         let focus = self.hover.or(selected);
         let near = focus.map(|f| self.neighbours(f));
@@ -881,18 +1143,21 @@ impl Render for MapView {
         let mut scene = Scene::default();
 
         let focus_link = |a: usize, b: usize| focus.is_some_and(|f| f == a || f == b);
-        // Hovering dims the rest of the map and shows titles: both fade instead of switching.
+        // Hovering dims the rest of the map and shows titles: both fade instead of switching. A fade goes on off screen
+        // too. With no focus, now or in the last frame, everything is lit.
         let mut fades = std::mem::take(&mut self.fades);
         fades.begin();
+        let dimming = near.is_some() || self.dimmed;
+        let mut lit = |key: u64, dim: bool| if dimming { fades.get(key, if dim { 0.0 } else { 1.0 }, 1.0) } else { 1.0 };
         let hk = &self.hashes;
         for &BodyLink { from: s, to: tgt, kind } in &self.links {
-            let (a, b) = (at(s), at(tgt));
+            let (a, b) = (self.at(s), self.at(tgt));
             let n = &self.shown.nodes[s];
-            let lit = fades.get(hk[s].wrapping_mul(31) ^ hk[tgt] ^ 0xa, if near.is_some() && !focus_link(s, tgt) { 0.0 } else { 1.0 }, 1.0);
+            let lit = lit(hk[s].wrapping_mul(31) ^ hk[tgt] ^ 0xa, near.is_some() && !focus_link(s, tgt));
             let faded = |c: Rgba, op: f32| alpha(c, 0.12 + (op - 0.12) * lit);
             match kind {
                 EdgeKind::Agent => {
-                    if far && !focus_link(s, tgt) {
+                    if (far && !focus_link(s, tgt)) || !on_screen(view, 16.0, 16.0, &[a, b]) {
                         continue;
                     }
                     scene.lines.push(Line { from: a, to: b, ctrl: None, width: 0.7, color: faded(self.color(n), 0.35), dashed: false });
@@ -902,6 +1167,9 @@ impl Render for MapView {
                     let len = (d.magnitude() as f32).max(1.0);
                     let back = (self.radius[tgt] + 5.0) * k / len;
                     let end = b - d * back;
+                    if !on_screen(view, 16.0, 16.0, &[a, end]) {
+                        continue;
+                    }
                     let color = if kind == EdgeKind::Spawn { rgb(0xa78bfa) } else { rgb(0xf472b6) };
                     let dashed = kind == EdgeKind::Fork;
                     scene.lines.push(Line { from: a, to: end, ctrl: None, width: 1.5, color: faded(color, 0.75), dashed });
@@ -910,13 +1178,15 @@ impl Render for MapView {
             }
         }
         for p in &self.pairs {
-            let (a, b) = (at(p.a), at(p.b));
+            let (a, b) = (self.at(p.a), self.at(p.b));
             let mid = point((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
             let ctrl = point(mid.x - (b.y - a.y) * 0.2, mid.y + (b.x - a.x) * 0.2);
             let color = if p.reports == p.n { green() } else { blue() };
             let fresh = now.saturating_sub(p.last) < 20 * 60_000;
-            let lit =
-                fades.get(hk[p.a].wrapping_mul(37) ^ hk[p.b] ^ 0xb, if near.is_some() && !focus_link(p.a, p.b) { 0.0 } else { 1.0 }, 1.0);
+            let lit = lit(hk[p.a].wrapping_mul(37) ^ hk[p.b] ^ 0xb, near.is_some() && !focus_link(p.a, p.b));
+            if !on_screen(view, 16.0, 16.0, &[a, ctrl, b]) {
+                continue;
+            }
             let op = 0.12 + (if fresh { 0.9 } else { 0.6 } - 0.12) * lit;
             let width = 1.3 + (p.n as f32).log2() * 1.1;
             scene.lines.push(Line { from: a, to: b, ctrl: Some(ctrl), width, color: alpha(color, op), dashed: false });
@@ -924,22 +1194,25 @@ impl Render for MapView {
 
         // Bubbles, then their titles: a title never covers another, the most important stays.
         let breath = (t.elapsed().as_secs_f32() + now as f32 / 1000.0 * std::f32::consts::TAU / 1.8).sin() * 0.5 + 0.5;
-        let mut order: Vec<usize> = (0..self.shown.nodes.len()).collect();
-        let prio = |b: usize| {
-            let n = &self.shown.nodes[b];
-            (Some(b) == selected) as u32 * 1_000_000 + state::working(n) as u32 * 100_000 + n.live as u32 * 10_000 + self.subagents[b]
-        };
-        order.sort_by_key(|&b| Reverse(prio(b)));
-        for &b in order.iter().rev() {
-            let n = &self.shown.nodes[b];
-            let agent = n.kind == NodeKind::Agent;
-            if far && agent && !near.as_ref().is_some_and(|s| s.contains(&b)) {
+        let mut order: Vec<(usize, f32)> = Vec::new();
+        for b in (0..self.shown.nodes.len()).rev() {
+            if far && self.shown.nodes[b].kind == NodeKind::Agent && !near.as_ref().is_some_and(|s| s.contains(&b)) {
                 continue;
             }
-            let c = at(b);
+            let lit = lit(hk[b] ^ 0xc, dim(b));
+            let reach = reach(self.radius[b] * k, k);
+            if on_screen(view, reach, reach, &[self.at(b)]) {
+                order.push((b, lit));
+            }
+        }
+        order.sort_by_cached_key(|&(b, _)| self.prio(b, selected));
+        let mut breathing = false;
+        for (b, lit) in order {
+            let n = &self.shown.nodes[b];
+            let agent = n.kind == NodeKind::Agent;
+            let c = self.at(b);
             let r = self.radius[b] * k;
             let pc = self.color(n);
-            let lit = fades.get(hk[b] ^ 0xc, if dim(b) { 0.0 } else { 1.0 }, 1.0);
             let op = 0.12 + (if n.archived && !n.live { 0.38 } else { 1.0 } - 0.12) * lit;
             let (fill, stroke, width, dashed) = match n.kind {
                 NodeKind::Remote | NodeKind::Ghost => (rgb(0x0b0c12), rgb(0xb8b9c6), 1.4, true),
@@ -950,6 +1223,7 @@ impl Render for MapView {
             };
             let selected = Some(b) == selected;
             if state::working(n) && !dim(b) {
+                breathing = true;
                 scene.circles.push(Circle {
                     center: c,
                     radius: r + 9.0 * k.max(0.6) * (1.0 + 0.35 * breath),
@@ -1010,108 +1284,14 @@ impl Render for MapView {
             }
         }
 
-        let mut kept: Vec<Bounds<Pixels>> = Vec::new();
-        #[cfg(feature = "snapshot")]
-        let mut spots: HashMap<usize, bool> = HashMap::new();
-        let cores: Vec<(usize, Bounds<Pixels>)> = (0..self.shown.nodes.len())
-            .filter(|&b| self.shown.nodes[b].kind != NodeKind::Agent)
-            .map(|b| {
-                let (c, r) = (at(b), self.radius[b] * k);
-                (b, Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(r * 2.0), px(r * 2.0))))
-            })
-            .collect();
-        let font_px = 10.5 * k.max(1.0);
-        for &b in &order {
-            let n = &self.shown.nodes[b];
-            if n.kind == NodeKind::Agent {
-                continue;
-            }
-            let in_focus = near.as_ref().is_some_and(|s| s.contains(&b));
-            let wanted = match self.titles {
-                Titles::Hover => in_focus,
-                Titles::Open => n.live || in_focus,
-                Titles::All => (!self.quiet[b] || in_focus) && (!far || n.live || in_focus),
-            };
-            let shown = fades.get(hk[b] ^ 0xd, if wanted && !dim(b) { 1.0 } else { 0.0 }, 0.0);
-            if shown < 0.01 {
-                continue;
-            }
-            let title: SharedString = clip(&n.title, 34).into();
-            let width = f32::from(
-                window
-                    .text_system()
-                    .shape_line(
-                        title.clone(),
-                        px(font_px),
-                        &[TextRun {
-                            len: title.len(),
-                            font: window.text_style().font(),
-                            color: Hsla::default(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        }],
-                        None,
-                    )
-                    .width(),
-            );
-            let c = at(b);
-            let r = self.radius[b] * k;
-            let h = font_px * 1.25;
-            let place = |above: bool| {
-                let y = if above { c.y - px(r + 3.0 + h) } else { c.y + px(r + 3.0) };
-                Bounds::new(point(c.x - px(width / 2.0), y), size(px(width), px(h)))
-            };
-            let soft = n.live || Some(b) == selected;
-            let free = |rect: &Bounds<Pixels>, ignore_cores: bool| {
-                !kept.iter().any(|k| k.intersects(rect)) && (ignore_cores || !cores.iter().any(|(o, cb)| *o != b && cb.intersects(rect)))
-            };
-            let spot = [(false, false), (true, false), (false, true), (true, true)]
-                .into_iter()
-                .filter(|(_, ignore)| !ignore || soft || in_focus)
-                .map(|(above, ignore)| (place(above), ignore))
-                .find(|(rect, ignore)| free(rect, *ignore));
-            let Some((rect, _)) = spot else { continue };
-            kept.push(rect);
-            #[cfg(feature = "snapshot")]
-            spots.insert(b, rect.origin.y < c.y);
-            let color = alpha(if n.live { rgb(0xffffff) } else { rgb(0xcfd0dc) }, shown);
-            scene.labels.push(Label {
-                at: point(c.x, rect.origin.y),
-                text: title,
-                size: font_px,
-                color,
-                centered: true,
-                weight: if n.live { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM },
-            });
-            if in_focus && let Some(m) = n.now.as_ref().filter(|_| state::working(n)) {
-                let line: SharedString = clip(&format!("⟳ {} · {}", state::tool_name(&m.tool), m.detail), 44).into();
-                scene.labels.push(Label {
-                    at: point(c.x, rect.origin.y + px(h)),
-                    text: line,
-                    size: font_px * 0.95,
-                    color: alpha(amber(), shown),
-                    centered: true,
-                    weight: FontWeight::NORMAL,
-                });
-            }
-            if far && self.subagents[b] > 0 {
-                scene.labels.push(Label {
-                    at: point(c.x + px(r + 5.0), c.y - px(h / 2.0)),
-                    text: format!("+{}", self.subagents[b]).into(),
-                    size: font_px * 0.95,
-                    color: muted(),
-                    centered: false,
-                    weight: FontWeight::SEMIBOLD,
-                });
-            }
-        }
+        let titles_for = TitlesFor { view, zoom: (k, self.tx, self.ty), focus, selected, titles: self.titles };
+        scene.labels = match self.placed.take() {
+            Some((made_for, labels)) if made_for == titles_for && !self.title_fades.moving => labels,
+            _ => Rc::new(self.place_titles(near.as_ref(), selected, far, window)),
+        };
+        self.placed = Some((titles_for, scene.labels.clone()));
         #[cfg(feature = "snapshot")]
         {
-            let moved = spots.iter().filter(|(b, up)| self.spots.get(b) != Some(up)).count()
-                + self.spots.keys().filter(|b| !spots.contains_key(b)).count();
-            glide::trace("titles", spots.len() as f32);
-            glide::trace("titles_moved", moved as f32);
             glide::trace("alpha", self.sim.alpha);
             let xy: HashMap<u64, (f32, f32)> = self.hashes.iter().zip(&self.sim.bodies).map(|(h, b)| (*h, (b.x, b.y))).collect();
             let moved =
@@ -1119,32 +1299,13 @@ impl Render for MapView {
             glide::trace("bubbles_moved", moved as f32);
             glide::trace("bubbles", xy.len() as f32);
             self.prev_xy = xy;
-            self.spots = spots;
-        }
-        // Project names, faint, behind everything: only where no title or bubble is.
-        {
-            let mut seen = HashSet::new();
-            for b in 0..self.shown.nodes.len() {
-                let n = &self.shown.nodes[b];
-                if !state::is_session(n) || !seen.insert(n.project.clone()) || self.sim.bodies[b].ring {
-                    continue;
-                }
-                let (ax, ay) = self.sim.bodies[b].anchor;
-                let p = point(px(tx + ax * k), px(ty + ay * k) - px(60.0 * k.max(0.5)));
-                let text: SharedString = n.project.to_uppercase().into();
-                let rect = Bounds::new(point(p.x - px(text.len() as f32 * 4.5), p.y), size(px(text.len() as f32 * 9.0), px(14.0)));
-                if !kept.iter().any(|k| k.intersects(&rect)) && !cores.iter().any(|(_, cb)| cb.intersects(&rect)) {
-                    let size = 11.0 * k.clamp(1.0, 1.4);
-                    scene.labels.insert(0, Label { at: p, text, size, color: faint(), centered: true, weight: FontWeight::SEMIBOLD });
-                }
-            }
         }
 
         // Comets: a dot flies along the arc, then a ripple at the receiver.
         self.comets.retain(|c| c.started.elapsed() < COMET + RIPPLE);
         for c in &self.comets {
             let (Some(&from), Some(&to)) = (self.shown.of.get(&c.from), self.shown.of.get(&c.to)) else { continue };
-            let (a, b) = (at(from), at(to));
+            let (a, b) = (self.at(from), self.at(to));
             let e = c.started.elapsed();
             if e < COMET {
                 let t = e.as_secs_f32() / COMET.as_secs_f32();
@@ -1158,7 +1319,8 @@ impl Render for MapView {
             }
         }
         fades.end();
-        if fades.moving {
+        (self.dimmed, self.breathing) = (near.is_some() || fades.moving, breathing);
+        if fades.moving || self.title_fades.moving {
             crate::glide::again(window, cx);
         }
         self.fades = fades;
@@ -1335,4 +1497,64 @@ fn legend_items() -> Div {
         .child(item(bar(blue()), t!("map.legend.message")))
         .child(item(bar(green()), t!("map.legend.report")))
         .child(item(dot(rgb(0x7c9cff)).size(px(5.0)), t!("map.legend.subagent")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bounds, Grid, LAYOUT_FILE, Pixels, Places, Point, on_screen, point, px, reach, size, write_places};
+    use std::sync::Mutex;
+
+    fn at(x: f32, y: f32) -> Point<Pixels> {
+        point(px(x), px(y))
+    }
+
+    #[test]
+    fn what_shows_on_screen() {
+        let shows = |margin: f32, points: &[Point<Pixels>]| on_screen(size(px(800.0), px(600.0)), margin, margin, points);
+        assert!(shows(10.0, &[at(400.0, 300.0)]));
+        assert!(!shows(10.0, &[at(-200.0, 300.0)]) && !shows(10.0, &[at(400.0, 811.0)]), "far out on either side");
+        // A bubble of 20 px whose middle is 30 px out: its halo still shows.
+        assert!(!shows(20.0, &[at(-30.0, 300.0)]) && shows(reach(20.0, 1.0), &[at(-30.0, 300.0)]));
+        assert!(shows(0.0, &[at(-500.0, 100.0), at(1500.0, 500.0)]), "a link that crosses, both ends out");
+        assert!(!shows(16.0, &[at(-500.0, -90.0), at(1500.0, -20.0)]), "a link that passes above");
+        assert!(shows(16.0, &[at(100.0, -90.0), at(400.0, 80.0), at(700.0, -90.0)]), "an arc that bends into view");
+    }
+
+    #[test]
+    fn the_grid_finds_what_comparing_with_all_finds() {
+        // Boxes of many sizes, some on negative coordinates and some wider than a cell.
+        let boxes: Vec<_> = (0..300_usize)
+            .map(|i| {
+                let (x, y) = ((i * 7919 % 1500) as f32 - 300.0, (i * 104_729 % 1100) as f32 - 250.0);
+                Bounds::new(at(x, y), size(px((i * 31 % 190) as f32 + 1.0), px((i * 17 % 40) as f32 + 1.0)))
+            })
+            .collect();
+        let mut grid = Grid::default();
+        for (i, b) in boxes.iter().enumerate().take(150) {
+            grid.add(i, *b);
+        }
+        let mut found = 0;
+        for (i, b) in boxes.iter().enumerate() {
+            let all = boxes.iter().enumerate().take(150).any(|(o, r)| o != i && r.intersects(b));
+            assert_eq!(grid.covers(b, Some(i)), all, "box {i}");
+            found += usize::from(all);
+        }
+        assert!(found > 30 && found < 270, "{found}: both answers should come up");
+    }
+
+    #[test]
+    fn older_places_never_replace_newer_ones() {
+        let dir = std::env::temp_dir().join(format!("asterism-places-{}", std::process::id()));
+        let places = |x: f32| Places::from([("24h".to_string(), [("s".to_string(), (x, 0.0))].into())]);
+        let read = || serde_json::from_slice::<Places>(&std::fs::read(dir.join(LAYOUT_FILE)).unwrap()).unwrap();
+        let written = Mutex::new(0);
+        write_places(&written, 0, &places(0.0), &dir);
+        assert!(!dir.exists(), "nothing settled yet: nothing to write");
+        write_places(&written, 2, &places(2.0), &dir);
+        write_places(&written, 1, &places(1.0), &dir);
+        assert_eq!(read(), places(2.0));
+        write_places(&written, 3, &places(3.0), &dir);
+        assert_eq!(read(), places(3.0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
