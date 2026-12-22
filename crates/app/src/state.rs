@@ -6,6 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 pub const PALETTE: [u32; 8] = [0x7c9cff, 0xff9f6b, 0xe879f9, 0xa3e635, 0x2dd4bf, 0xfacc15, 0xfda4af, 0x93c5fd];
@@ -101,6 +102,13 @@ pub fn is_session(n: &Node) -> bool {
 
 pub fn working(n: &Node) -> bool {
     n.live && (n.status == "busy" || n.status == "shell")
+}
+
+/// The sessions that run, on every machine: working ones first, then the latest active.
+pub fn open(g: &Graph) -> Vec<&Node> {
+    let mut open: Vec<&Node> = g.nodes.iter().filter(|n| n.runs()).collect();
+    open.sort_by_key(|n| Reverse((working(n), n.last_at)));
+    open
 }
 
 /// Lowercase without accents, so "resume" finds "Résumé".

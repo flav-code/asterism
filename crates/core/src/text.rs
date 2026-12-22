@@ -89,6 +89,24 @@ pub fn is_claude(cmd: &str) -> bool {
     (is_path && (name == "claude" || name == "claude.exe")) || NODE_CLAUDE.is_match(cmd)
 }
 
+/// First options of the `claude` processes that are not a session: the desktop app's windows (on Windows, where it is
+/// a claude.exe too), the servers of a session's tools, and what keeps background sessions ready.
+const HELPERS: &[&str] = &[
+    "--type=",
+    "--chrome-native-host",
+    "--claude-in-chrome-mcp",
+    "--computer-use-mcp",
+    "--computer-use-helper",
+    "--bg-spare",
+    "--bg-pty-host",
+    "--daemon-worker",
+];
+
+/// Whether an `is_claude` command line runs one of its helpers, not a session.
+pub fn is_helper(cmd: &str) -> bool {
+    cmd.find(" -").is_some_and(|i| HELPERS.iter().any(|h| cmd[i + 1..].starts_with(h)))
+}
+
 /// Whether a command line runs the `docker` or `docker-compose` program.
 pub fn is_docker_cli(cmd: &str) -> bool {
     DOCKER_CLI.is_match(cmd)

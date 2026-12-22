@@ -51,6 +51,16 @@
         "other": "sous-agents"
       }
     },
+    "running": {
+      "label": "en cours",
+      "tip": "Sessions d'agent en cours sur cet ordinateur",
+      "tip_sub": "Quels que soient la période, le projet et la recherche.",
+      "terminal": "Terminal",
+      "desktop": "App de bureau",
+      "print": "Mode print (-p)",
+      "other": "Autre",
+      "working": "%{n} au travail"
+    },
     "all_projects": "Tous les projets",
     "archived": "Archivées",
     "subagents": "Sous-agents",

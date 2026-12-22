@@ -1,7 +1,7 @@
 //! The machine: its processes, CPU and memory. Each sample's CPU figures cover the time since the previous one.
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,6 +19,26 @@ pub struct Proc {
     pub mem: u64,
     /// Start time, in seconds since the epoch.
     pub start: u64,
+    /// `-p` or `--print` is one of its arguments. Read from the arguments themselves: once joined in `cmd`, a prompt
+    /// that holds " -p " looks the same.
+    pub prints: bool,
+}
+
+/// What a process runs, where and since when; its CPU and memory are left at 0.
+fn program(p: &sysinfo::Process) -> Proc {
+    let cmd = p.cmd().iter().map(|s| s.to_string_lossy()).collect::<Vec<_>>().join(" ");
+    let name = p.name().to_string_lossy().into_owned();
+    Proc {
+        pid: p.pid().as_u32(),
+        ppid: p.parent().map_or(0, |q| q.as_u32()),
+        cmd: if cmd.is_empty() { name.clone() } else { cmd },
+        name,
+        exe: p.exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default(),
+        cwd: p.cwd().map(|c| c.to_string_lossy().into_owned()).filter(|c| !c.is_empty()),
+        start: p.start_time(),
+        prints: p.cmd().iter().any(|a| a == "-p" || a == "--print"),
+        ..Default::default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,23 +113,16 @@ impl HostSampler {
         self.sys
             .processes()
             .values()
-            .map(|p| {
-                let pid = p.pid().as_u32();
-                let cmd = p.cmd().iter().map(|s| s.to_string_lossy()).collect::<Vec<_>>().join(" ");
-                let name = p.name().to_string_lossy().into_owned();
-                Proc {
-                    pid,
-                    ppid: p.parent().map_or(0, |q| q.as_u32()),
-                    cmd: if cmd.is_empty() { name.clone() } else { cmd },
-                    name,
-                    exe: p.exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default(),
-                    cwd: p.cwd().map(|c| c.to_string_lossy().into_owned()).filter(|c| !c.is_empty()),
-                    cpu: p.cpu_usage(),
-                    mem: footprint(pid).unwrap_or_else(|| p.memory()),
-                    start: p.start_time(),
-                }
-            })
+            .map(|p| Proc { cpu: p.cpu_usage(), mem: footprint(p.pid().as_u32()).unwrap_or_else(|| p.memory()), ..program(p) })
             .collect()
+    }
+
+    /// Every process that runs now, without the CPU and memory, which `processes` spends most of its time on.
+    pub fn programs(&mut self) -> Vec<Proc> {
+        let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_cwd(UpdateKind::OnlyIfNotSet).without_tasks();
+        self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        // One that ended stays listed until its parent asks how.
+        self.sys.processes().values().filter(|p| p.status() != ProcessStatus::Zombie).map(program).collect()
     }
 
     /// The machine now: CPU, memory, swap and, on macOS, memory pressure.

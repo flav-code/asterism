@@ -153,9 +153,10 @@ impl Panel {
     }
 
     fn overview(&self, g: &Graph, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut live: Vec<&Node> = g.nodes.iter().filter(|n| state::is_session(n) && n.live).collect();
-        live.sort_by(|a, b| state::working(b).cmp(&state::working(a)).then(b.last_at.cmp(&a.last_at)));
-        let busy = live.iter().filter(|n| state::working(n)).count();
+        let live = state::open(g);
+        // The list has every machine's; the numbers are this computer's, as in the header.
+        let here: Vec<&&Node> = live.iter().filter(|n| n.runs_here()).collect();
+        let busy = here.iter().filter(|n| state::working(n)).count();
         let agents = g.nodes.iter().filter(|n| n.kind == NodeKind::Agent && n.live).count();
         let big = |n: usize, label: &str, color: Rgba| {
             div()
@@ -223,7 +224,7 @@ impl Panel {
                     div()
                         .flex()
                         .gap(px(8.0))
-                        .child(big(live.len(), &i18n::count("panel.overview.open_count", live.len() as u64), text()))
+                        .child(big(here.len(), &i18n::count("panel.overview.open_count", here.len() as u64), text()))
                         .child(big(busy, &t!("panel.overview.working"), amber()))
                         .child(big(agents, &i18n::count("panel.overview.agents_count", agents as u64), text())),
                 )
