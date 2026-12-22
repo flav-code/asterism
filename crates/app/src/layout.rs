@@ -33,6 +33,17 @@ pub struct Sim {
     pub ring_r: f32,
 }
 
+/// The room kept around a bubble of the ring, and how it repels the others: little, so that they stay in line.
+pub const RING_PAD: f32 = 4.0;
+pub const RING_CHARGE: f32 = -30.0;
+
+/// The ring's radius: around the middle, which grows with the bubbles in it, and long enough for its own bubbles, given
+/// by their collision radius, to sit side by side.
+pub fn ring_radius(middle: usize, on_ring: impl Iterator<Item = f32>) -> f32 {
+    let round: f32 = on_ring.map(|r| 2.0 * r).sum();
+    (170.0 + (middle as f32).sqrt() * 42.0).max(round / std::f32::consts::TAU)
+}
+
 const ALPHA_MIN: f32 = 0.001;
 const ALPHA_DECAY: f32 = 0.025;
 const VELOCITY_KEEP: f32 = 0.6;
@@ -280,5 +291,41 @@ mod tests {
         }
         let (a, b) = (&sim.bodies[0], &sim.bodies[1]);
         assert!((a.x - b.x).hypot(a.y - b.y) < 200.0, "the link should hold its ends together");
+    }
+
+    fn settle(sim: &mut Sim, alpha: f32) {
+        sim.alpha = alpha;
+        while sim.running() {
+            sim.tick();
+        }
+        sim.bodies.iter_mut().for_each(|b| b.pinned = true);
+    }
+
+    /// 300 closed sessions with no link, at once or as the history is read: those already there hold still.
+    #[test]
+    fn a_full_ring_neither_overlaps_nor_reaches_the_middle() {
+        const R: f32 = 7.0;
+        for steps in [vec![300], vec![20, 60, 120, 200, 300], vec![299, 300]] {
+            let middle = (0..30).map(|i| Body { r: R + 34.0, anchor_pull: 0.045, ..body((i % 6) as f32 * 9.0, (i / 6) as f32 * 9.0) });
+            let mut sim = Sim { bodies: middle.collect(), links: vec![], alpha: 0.0, ring_r: 0.0 };
+            for (step, &n) in steps.iter().enumerate() {
+                sim.ring_r = ring_radius(30, (0..n).map(|_| R + RING_PAD));
+                for i in sim.bodies.len() - 30..n {
+                    let (sin, cos) = (i as f32 * 2.4).sin_cos();
+                    let (x, y) = (sim.ring_r * cos, sim.ring_r * sin);
+                    sim.bodies.push(Body { r: R + RING_PAD, charge: RING_CHARGE, ring: true, ..body(x, y) });
+                }
+                settle(&mut sim, if step == 0 { 1.0 } else { 0.35 });
+            }
+            let far = |b: &Body| b.x.hypot(b.y);
+            let (middle, ring) = sim.bodies.split_at(30);
+            let middle = middle.iter().map(far).fold(0.0, f32::max);
+            for (i, a) in ring.iter().enumerate() {
+                assert!(far(a) - R > middle + R, "{steps:?}: a bubble of the ring at {}, the middle ends at {middle}", far(a));
+                for b in &ring[i + 1..] {
+                    assert!((a.x - b.x).hypot(a.y - b.y) > 2.0 * R, "{steps:?}: two bubbles of the ring overlap");
+                }
+            }
+        }
     }
 }

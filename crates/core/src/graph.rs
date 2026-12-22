@@ -67,6 +67,9 @@ pub struct Node {
     pub title: String,
     pub project: String,
     pub cwd: Option<String>,
+    /// The folder of the worktree it works in, when it does.
+    #[serde(default)]
+    pub worktree: Option<String>,
     pub created_at: u64,
     pub last_at: u64,
     pub archived: bool,
@@ -323,6 +326,7 @@ fn node(id: &str, kind: NodeKind, title: &str, project: &str) -> Node {
         title: title.into(),
         project: project.into(),
         cwd: None,
+        worktree: None,
         created_at: 0,
         last_at: 0,
         archived: false,
@@ -501,6 +505,7 @@ impl Visualizer {
             n.project = sessions::project_of(d.origin_cwd.as_deref().or(d.cwd.as_deref()).unwrap_or("?"));
             (n.cwd, n.created_at, n.last_at, n.archived) = (d.cwd.clone(), d.created_at, d.last_activity_at, d.archived);
             n.machine = d.ssh.clone().unwrap_or_default();
+            n.worktree = d.worktree.clone();
             (n.model, n.profile, n.branch, n.turns, n.scheduled) =
                 (d.model.clone(), Some(d.profile.clone()), d.branch.clone(), d.turns, d.scheduled);
             n.prs = d.prs.iter().map(|p| PrView { n: p.n, url: p.url.clone(), state: p.state.clone(), repo: p.repo.clone() }).collect();
@@ -752,6 +757,9 @@ impl Visualizer {
         self.cli_to_node = cli_to_node;
         self.titles =
             nodes.values().map(|n| (n.id.clone(), Titled { title: n.title.clone(), project: n.project.clone(), kind: n.kind })).collect();
+        for n in nodes.values_mut() {
+            n.worktree = n.cwd.as_deref().and_then(sessions::worktree_of).or(n.worktree.take());
+        }
         // A subagent runs where its session does.
         let machine_of: HashMap<String, String> =
             nodes.values().filter(|n| !n.machine.is_empty()).map(|n| (n.id.clone(), n.machine.clone())).collect();
@@ -1140,11 +1148,12 @@ mod tests {
             "message": { "role": "user", "content": "Fix the login page" } });
         let reply = r#"{"type":"assistant","timestamp":"2026-11-08T10:01:00Z","message":{"content":[{"type":"text","text":"Done"}]}}"#;
         fs::write(dir.join("aaa.jsonl"), format!("{line}\n{reply}\n")).unwrap();
-        let mut maps = 0;
-        follow(&home, Some(&cache), |_, _| {
-            maps += 1;
+        let (mut maps, mut last) = (0, Arc::new(Graph::default()));
+        follow(&home, Some(&cache), |g, _| {
+            (maps, last) = (maps + 1, g);
             maps < 3
         });
+        assert_eq!(last.nodes[0].worktree.as_deref(), worktree.to_str());
         let kept: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
         assert_eq!(kept["worktrees"][worktree.to_str().unwrap()], "app");
         fs::remove_dir_all(&home).ok();

@@ -13,6 +13,8 @@ pub struct Settings {
     pub project: Option<String>,
     pub archived: bool,
     pub agents: bool,
+    /// The map shows one bubble per piece of work.
+    pub grouped: bool,
     pub titles: String,
     /// The map's legend is unfolded.
     pub legend: bool,
@@ -68,6 +70,7 @@ impl Default for Settings {
             project: None,
             archived: true,
             agents: true,
+            grouped: true,
             titles: "hover".into(),
             legend: true,
             panel: true,
@@ -147,6 +150,7 @@ impl Settings {
             project: v.get("project").and_then(Value::as_str).map(str::to_string),
             archived: b("archived", d.archived),
             agents: b("agents", d.agents),
+            grouped: b("grouped", d.grouped),
             titles: s("map_titles", &d.titles),
             legend: b("map_legend", d.legend),
             panel: b("panel", d.panel),
@@ -178,7 +182,8 @@ impl Settings {
         }
         let v = json!({
             "tab": self.tab, "range": self.range, "project": self.project, "archived": self.archived, "agents": self.agents,
-            "map_titles": self.titles, "map_legend": self.legend, "panel": self.panel, "feed": self.feed, "feed_h": self.feed_h,
+            "grouped": self.grouped, "map_titles": self.titles, "map_legend": self.legend, "panel": self.panel, "feed": self.feed,
+            "feed_h": self.feed_h,
             "usage_range": self.usage_range, "usage_metric": self.usage_metric, "language": self.language,
             "machines": self.machines.iter().map(Machine::written).collect::<Vec<_>>(),
             "seen_version": self.seen_version,

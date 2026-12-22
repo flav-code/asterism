@@ -105,6 +105,10 @@ It shows:
   read, unknown fields are ignored and missing files are fine.
 - **Projects** are named after the session's folder. In a git worktree, it is the repository's name, read from the
   worktree's `.git` file and kept once the worktree is deleted.
+- **Pieces of work:** on the map, the sessions of one project that work on the same issue share a bubble, which says
+  how many they are; a click unfolds it, another folds it. The issue comes from the session's name, as in
+  `pitwall #12 Builder · …`; a session whose name gives none goes with those of its worktree. The project menu turns
+  this off.
 - **Processes** are matched to a session by the registry's process id, else by `--resume <id>`, else by folder and
   start time. Everything under a session's process counts for it; a process that detached from it (its parent is
   now `launchd` or `init`) is matched by its folder.

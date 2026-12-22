@@ -54,6 +54,7 @@
     "all_projects": "All projects",
     "archived": "Archived",
     "subagents": "Subagents",
+    "grouped": "Group by issue or worktree",
     "replay": "▶ Replay",
     "stop": "■ Stop",
     "reading_history": "Reading history",

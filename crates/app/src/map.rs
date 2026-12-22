@@ -1,13 +1,16 @@
 //! The Map tab: sessions as bubbles gathered by project, linked by who started or forked whom, by the messages
-//! they send, and to their subagents. Positions are kept between launches so the map looks the same each time.
+//! they send, and to their subagents; the sessions of one piece of work share a bubble (see `bubbles`). Positions are
+//! kept between launches so the map looks the same each time.
+use crate::bubbles::{self, BodyLink, BodyMsg, Bubbles};
 use crate::glide;
-use crate::layout::{Body, Link, Sim};
+use crate::layout::{self, Body, Link, Sim};
 use crate::seg::Seg;
 use crate::settings::{self, Settings};
 use crate::state::{self, Filters, Origin};
 use crate::ui::*;
 use crate::ui::{blue, green}; // over gpui's colors of the same names
 use asterism_core::graph::{EdgeKind, Graph, MsgKind, Node, NodeKind};
+use asterism_core::i18n;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -53,8 +56,8 @@ struct Comet {
 }
 
 /// Where the places of the bubbles are kept. A new name lays every map out again, once: the places in
-/// `positions-by-range.json` gathered the sessions of a pitwall worktree by issue, not by repository.
-pub const LAYOUT_FILE: &str = "positions-by-range-2.json";
+/// `positions-by-range-2.json` piled the closed sessions up in a ring that was too short for them.
+pub const LAYOUT_FILE: &str = "positions-by-range-3.json";
 
 const COMET: Duration = Duration::from_millis(1300);
 const RIPPLE: Duration = Duration::from_millis(1000);
@@ -64,9 +67,10 @@ pub struct MapView {
     filters: Filters,
     colors: HashMap<String, Rgba>,
     sim: Sim,
-    /// Body index → graph node index, and back by id.
-    node_of: Vec<usize>,
-    body_of: HashMap<String, usize>,
+    /// What the map shows, by body index.
+    shown: Bubbles,
+    /// The groups whose sessions show around them, by the id of their bubble.
+    unfolded: HashSet<String>,
     radius: Vec<f32>,
     links: Vec<BodyLink>,
     pairs: Vec<Pair>,
@@ -113,14 +117,6 @@ pub struct MapView {
 
 impl EventEmitter<MapEvent> for MapView {}
 
-/// A link drawn between two bubbles, by their body indexes.
-#[derive(Clone, Copy)]
-struct BodyLink {
-    from: usize,
-    to: usize,
-    kind: EdgeKind,
-}
-
 /// A wheel zoom on its way.
 #[derive(Clone, Copy)]
 struct Zooming {
@@ -147,6 +143,10 @@ fn radius_of(n: &Node, deg: u32) -> f32 {
         NodeKind::Remote | NodeKind::Ghost => 8.0,
         _ => 7.0 + ((n.turns as f32 * 0.6 + deg as f32 * 2.0).sqrt() * 1.6).min(14.0),
     }
+}
+
+fn group_radius(sessions: usize) -> f32 {
+    10.0 + ((sessions as f32).sqrt() * 2.0).min(14.0)
 }
 
 /// The same small offset for the same id: new bubbles start near their anchor without being random.
@@ -191,8 +191,8 @@ impl MapView {
             filters: Filters::default(),
             colors: HashMap::new(),
             sim: Sim { bodies: Vec::new(), links: Vec::new(), alpha: 0.0, ring_r: 360.0 },
-            node_of: Vec::new(),
-            body_of: HashMap::new(),
+            shown: Bubbles::default(),
+            unfolded: HashSet::new(),
             radius: Vec::new(),
             links: Vec::new(),
             pairs: Vec::new(),
@@ -249,15 +249,14 @@ impl MapView {
     }
 
     fn any_working(&self) -> bool {
-        let Some(g) = &self.graph else { return false };
-        self.node_of.iter().any(|&i| state::working(&g.nodes[i]) || (g.nodes[i].kind == NodeKind::Agent && g.nodes[i].live))
+        self.shown.nodes.iter().any(|n| state::working(n) || (n.kind == NodeKind::Agent && n.live))
     }
 
     pub fn set_graph(&mut self, graph: Arc<Graph>, filters: &Filters, cx: &mut Context<Self>) {
         let first = self.graph.is_none();
         if std::mem::take(&mut self.forget) {
             (self.saved, self.saved_by_range) = (HashMap::new(), HashMap::new());
-            (self.body_of, self.sim.bodies, self.newcomers) = (HashMap::new(), Vec::new(), HashSet::new());
+            (self.shown, self.sim.bodies, self.newcomers) = (Bubbles::default(), Vec::new(), HashSet::new());
             (self.first_layout, self.fit_pending) = (true, true);
         }
         // New messages fly from sender to receiver (not the ones already there when the map opened).
@@ -270,8 +269,8 @@ impl MapView {
             self.first_layout = true;
             self.fit_pending = true;
         }
-        // Another range: its own saved picture, and none of the bubbles of the last one.
-        let range_key = format!("{:?}", filters.range_h);
+        // Another range, or sessions no longer in groups: its own saved picture, and none of the bubbles of the last one.
+        let range_key = format!("{:?}{}", filters.range_h, if filters.grouped { " grouped" } else { "" });
         if range_key != self.range_key {
             let previous = std::mem::take(&mut self.saved);
             if !self.range_key.is_empty() {
@@ -279,7 +278,9 @@ impl MapView {
             }
             self.saved = self.saved_by_range.get(&range_key).cloned().unwrap_or_default();
             self.range_key = range_key;
-            (self.body_of, self.sim.bodies, self.newcomers) = (HashMap::new(), Vec::new(), HashSet::new());
+            // The group selected may not be there: its session is, in a group or not.
+            self.selected = self.selected.take().map(|id| self.shown.session(id));
+            (self.shown, self.sim.bodies, self.newcomers) = (Bubbles::default(), Vec::new(), HashSet::new());
         }
         self.filters = filters.clone();
         self.colors = state::project_colors(&graph);
@@ -289,24 +290,30 @@ impl MapView {
     }
 
     pub fn queue_comet(&mut self, from: &str, to: &str, report: bool) {
-        if self.body_of.contains_key(from) && self.body_of.contains_key(to) {
+        // Between two sessions of one bubble, nothing flies.
+        if let (Some(a), Some(b)) = (self.shown.of.get(from), self.shown.of.get(to))
+            && a != b
+        {
             let (from, to) = (from.to_string(), to.to_string());
             self.comets.push(Comet { from, to, started: Instant::now(), color: if report { green() } else { blue() } });
         }
     }
 
+    /// The session the rest of the window shows for a bubble: a group's latest one.
+    pub fn session(&self, id: String) -> String {
+        self.shown.session(id)
+    }
+
     fn relayout(&mut self) {
         let Some(g) = self.graph.clone() else { return };
         let v = state::visible(&g, &self.filters, now_ms());
-        let index: HashMap<&str, usize> = g.nodes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
-        let shown: HashMap<usize, usize> = v.nodes.iter().enumerate().map(|(b, &i)| (i, b)).collect();
-        let body = |id: &str| index.get(id).and_then(|i| shown.get(i)).copied();
+        let shown = Bubbles::new(&g, &v, self.filters.grouped, &self.unfolded);
+        let nodes = &shown.nodes;
 
-        let mut deg = vec![0u32; v.nodes.len()];
+        let mut deg = vec![0u32; nodes.len()];
         let mut pairs: HashMap<(usize, usize), Pair> = HashMap::new();
-        for &mi in &v.messages {
-            let m = &g.messages[mi];
-            let (Some(a), Some(b)) = (body(&m.from), body(&m.to)) else { continue };
+        for &BodyMsg { from: a, to: b, msg } in &shown.messages {
+            let m = &g.messages[msg];
             deg[a] += 1;
             deg[b] += 1;
             let key = (a.min(b), a.max(b));
@@ -315,13 +322,9 @@ impl MapView {
             p.reports += u32::from(m.kind == MsgKind::Report);
             p.last = p.last.max(m.ts);
         }
-        let links: Vec<BodyLink> = v
-            .edges
-            .iter()
-            .filter_map(|&e| Some(BodyLink { from: body(&g.edges[e].from)?, to: body(&g.edges[e].to)?, kind: g.edges[e].kind }))
-            .collect();
-        let mut linked = vec![false; v.nodes.len()];
-        let mut subagents = vec![0u32; v.nodes.len()];
+        let mut links = shown.links.clone();
+        let mut linked = vec![false; nodes.len()];
+        let mut subagents = vec![0u32; nodes.len()];
         for &BodyLink { from: a, to: b, kind } in &links {
             linked[a] = true;
             linked[b] = true;
@@ -333,8 +336,17 @@ impl MapView {
             linked[p.a] = true;
             linked[p.b] = true;
         }
-        let nodes: Vec<&Node> = v.nodes.iter().map(|&i| &g.nodes[i]).collect();
-        let radius: Vec<f32> = nodes.iter().zip(&deg).map(|(n, &d)| radius_of(n, d)).collect();
+        // The sessions of an unfolded group hang from its bubble, as subagents do from a session.
+        for (b, hub) in shown.hub.iter().enumerate() {
+            if let Some(hub) = *hub {
+                linked[hub] |= linked[b];
+                linked[b] = true;
+                links.push(BodyLink { from: hub, to: b, kind: EdgeKind::Agent });
+            }
+        }
+        let radius: Vec<f32> = (0..nodes.len())
+            .map(|b| if shown.holds[b].is_empty() { radius_of(&nodes[b], deg[b]) } else { group_radius(shown.holds[b].len()) })
+            .collect();
         let iso: Vec<bool> = nodes.iter().zip(&linked).map(|(n, &l)| state::is_session(n) && !n.live && !l).collect();
         let many = nodes.iter().filter(|n| state::is_session(n)).count() > 24;
         self.quiet = nodes.iter().zip(&deg).map(|(n, &d)| n.kind != NodeKind::Agent && many && !n.live && d < 2).collect();
@@ -354,10 +366,13 @@ impl MapView {
             anchors.insert(p, (a.cos() * r, a.sin() * r));
         }
         let remote = (0.0, big + 260.0);
-        self.sim.ring_r = 170.0 + (nodes.iter().zip(&iso).filter(|(n, i)| !**i && n.kind != NodeKind::Agent).count() as f32).sqrt() * 42.0;
+        let middle = nodes.iter().zip(&iso).filter(|(n, i)| !**i && n.kind != NodeKind::Agent).count();
+        let on_ring = radius.iter().zip(&iso).filter(|(_, i)| **i).map(|(r, _)| r + layout::RING_PAD);
+        let ring_r = layout::ring_radius(middle, on_ring);
+        self.sim.ring_r = ring_r;
 
         let mut h = DefaultHasher::new();
-        for n in &nodes {
+        for n in nodes {
             n.id.hash(&mut h);
         }
         for l in &links {
@@ -370,22 +385,41 @@ impl MapView {
         let changed = signature != self.signature;
         self.signature = signature;
 
+        // Where each session was: a folded one, where its group's bubble was.
         let old: HashMap<String, (f32, f32)> =
-            self.body_of.iter().filter_map(|(id, &b)| self.sim.bodies.get(b).map(|bd| (id.clone(), (bd.x, bd.y)))).collect();
-        let mut restored = 0;
-        let mut bodies = Vec::with_capacity(nodes.len());
+            self.shown.of.iter().filter_map(|(id, &b)| self.sim.bodies.get(b).map(|bd| (id.clone(), (bd.x, bd.y)))).collect();
+        let place = |id: &String| old.get(id).or_else(|| self.saved.get(id)).copied();
+        let mut unknown: Vec<usize> = Vec::new();
+        let mut bodies: Vec<Body> = Vec::with_capacity(nodes.len());
         for (b, n) in nodes.iter().enumerate() {
             let anchor = anchors.get(n.project.as_str()).copied().unwrap_or(remote);
-            let known = old.get(&n.id).or_else(|| self.saved.get(&n.id)).copied();
-            restored += usize::from(known.is_some());
+            // Its session went into a group's bubble or came out of it: the subagent follows.
+            let moved = n.parent.as_deref().is_some_and(|p| self.shown.shows(p).is_some_and(|was| Some(was) != shown.shows(p)));
+            let known = if shown.hub[b].is_some() {
+                // Unfolded sessions find room around their group each time.
+                old.get(&n.id).copied().filter(|_| self.shown.shows(&n.id) == Some(&n.id))
+            } else if moved {
+                None
+            } else {
+                // A new group takes the place of a session it holds.
+                place(&n.id).or_else(|| shown.holds[b].iter().rev().find_map(place))
+            };
             let (x, y) = known.unwrap_or_else(|| {
-                let near = n.parent.as_deref().and_then(|p| old.get(p).or_else(|| self.saved.get(p))).copied().unwrap_or(anchor);
+                unknown.push(b);
                 let (jx, jy) = jitter(&n.id);
+                if iso[b] {
+                    let (sin, cos) = (jx / 60.0 * std::f32::consts::TAU).sin_cos();
+                    return (ring_r * cos, ring_r * sin);
+                }
+                let hub = shown.hub[b].map(|hub| (bodies[hub].x, bodies[hub].y));
+                let near = hub.or_else(|| n.parent.as_ref().and_then(place)).unwrap_or(anchor);
                 (near.0 + jx, near.1 + jy)
             });
             let agent = n.kind == NodeKind::Agent;
             let pad = if agent {
                 1.2
+            } else if iso[b] {
+                layout::RING_PAD
             } else if n.live {
                 34.0
             } else if deg[b] >= 2 {
@@ -401,23 +435,28 @@ impl MapView {
                 // While newcomers find their place, every bubble already on the map holds still.
                 pinned: !self.newcomers.is_empty() && known.is_some() && !self.newcomers.contains(&n.id),
                 r: radius[b] + pad,
-                charge: if agent { -14.0 } else { -200.0 },
+                charge: if agent {
+                    -14.0
+                } else if iso[b] {
+                    layout::RING_CHARGE
+                } else {
+                    -200.0
+                },
                 anchor,
-                anchor_pull: if agent || iso[b] { 0.0 } else { 0.045 },
+                anchor_pull: if agent || iso[b] || shown.hub[b].is_some() { 0.0 } else { 0.045 },
                 ring: iso[b],
             });
         }
         self.sim.links = links
             .iter()
             .map(|&BodyLink { from: s, to: t, kind }| match kind {
+                EdgeKind::Agent if shown.hub[t].is_some() => Link { s, t, distance: 40.0 + radius[s] + radius[t], strength: 1.0 },
                 EdgeKind::Agent => Link { s, t, distance: 22.0 + radius[s], strength: 1.0 },
                 _ => Link { s, t, distance: 85.0, strength: 0.45 },
             })
             .chain(pairs.values().map(|p| Link { s: p.a, t: p.b, distance: 130.0, strength: 0.14 }))
             .collect();
         self.sim.bodies = bodies;
-        self.node_of = v.nodes.clone();
-        self.body_of = nodes.iter().enumerate().map(|(b, n)| (n.id.clone(), b)).collect();
         self.radius = radius;
         self.links = links;
         self.pairs = pairs.into_values().collect();
@@ -430,16 +469,10 @@ impl MapView {
                 h.finish()
             })
             .collect();
-        // The hovered bubble's number is the last layout's: find the bubble under the mouse again.
-        if self.hover.is_some() {
-            self.hover = self.hit(self.mouse);
-        }
         if changed || self.first_layout {
             // A bubble on the map never moves on its own: new links or arcs between known bubbles only redraw, and
             // new bubbles find their place around the others, which hold still. Only a first map lays out freely.
-            let unknown: Vec<usize> =
-                (0..nodes.len()).filter(|&b| !old.contains_key(&nodes[b].id) && !self.saved.contains_key(&nodes[b].id)).collect();
-            if restored == 0 && !nodes.is_empty() {
+            if unknown.len() == nodes.len() && !nodes.is_empty() {
                 self.newcomers.clear();
                 self.sim.alpha = 1.0;
             } else if !unknown.is_empty() {
@@ -451,6 +484,11 @@ impl MapView {
             }
             self.first_layout = nodes.is_empty();
         }
+        self.shown = shown;
+        // The hovered bubble's number is the last layout's: find the bubble under the mouse again.
+        if self.hover.is_some() {
+            self.hover = self.hit(self.mouse);
+        }
     }
 
     fn settle(&mut self) {
@@ -459,10 +497,11 @@ impl MapView {
         }
         self.newcomers.clear();
         let Some(g) = &self.graph else { return };
-        for (b, &i) in self.node_of.iter().enumerate() {
-            self.saved.insert(g.nodes[i].id.clone(), (self.sim.bodies[b].x, self.sim.bodies[b].y));
+        for (b, n) in self.shown.nodes.iter().enumerate().filter(|(b, _)| self.shown.hub[*b].is_none()) {
+            self.saved.insert(n.id.clone(), (self.sim.bodies[b].x, self.sim.bodies[b].y));
         }
-        let ids: HashSet<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+        let ids: HashSet<Cow<str>> =
+            g.nodes.iter().flat_map(|n| [Some(Cow::from(&n.id)), bubbles::work_of(n).map(Cow::from)]).flatten().collect();
         self.saved.retain(|id, _| ids.contains(id.as_str()));
         self.saved_by_range.insert(self.range_key.clone(), self.saved.clone());
         let dir = settings::data_dir();
@@ -539,6 +578,27 @@ impl MapView {
         set
     }
 
+    /// A click selects a bubble, or lets it go when it was selected. A group unfolds and is selected, or folds and is let go.
+    fn click(&mut self, hit: Option<usize>) {
+        let id = hit.map(|b| self.shown.nodes[b].id.clone());
+        let Some(group) = id.clone().filter(|_| hit.is_some_and(|b| !self.shown.holds[b].is_empty())) else {
+            self.selected = if id == self.selected { None } else { id };
+            return;
+        };
+        if self.unfolded.remove(&group) {
+            self.selected = None;
+        } else {
+            self.unfolded.insert(group);
+            self.selected = id;
+        }
+        self.relayout();
+    }
+
+    /// The bubble of the selected session: its group's when that is folded.
+    fn selected_bubble(&self) -> Option<usize> {
+        self.selected.as_ref().and_then(|s| self.shown.of.get(s).copied())
+    }
+
     fn color(&self, n: &Node) -> Rgba {
         match n.kind {
             NodeKind::Remote | NodeKind::Ghost => rgb(0xb8b9c6),
@@ -553,6 +613,8 @@ struct Scene {
     lines: Vec<Line>,
     arrows: Vec<Arrow>,
     circles: Vec<Circle>,
+    /// How many sessions each group holds, on its bubble.
+    counts: Vec<Label>,
     labels: Vec<Label>,
     comets: Vec<CometHead>,
     ripples: Vec<Ripple>,
@@ -691,7 +753,7 @@ fn paint(scene: Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App
         let b = Bounds::new(point(c.x - px(4.5), c.y - px(4.5)), size(px(9.0), px(9.0)));
         window.paint_quad(quad(b, px(4.5), rgb(0xffffff), px(2.0), *color, BorderStyle::Solid));
     }
-    for Label { at: p, text, size: font_size, color, centered: center, weight } in scene.labels {
+    for Label { at: p, text, size: font_size, color, centered: center, weight } in scene.counts.into_iter().chain(scene.labels) {
         let font = Font { weight, ..window.text_style().font() };
         let run = |c: Rgba| TextRun {
             len: text.len(),
@@ -794,7 +856,7 @@ impl Render for MapView {
                 crate::glide::again(window, cx); // the canvas has no size before its first frame
             }
         }
-        let Some(g) = self.graph.clone() else {
+        if self.graph.is_none() {
             return div()
                 .id("map")
                 .size_full()
@@ -803,14 +865,15 @@ impl Render for MapView {
                 .justify_center()
                 .text_color(muted())
                 .child(t!("map.loading").to_string());
-        };
+        }
 
         let (k, tx, ty) = (self.k, self.tx, self.ty);
         let at = |b: usize| point(px(tx + self.sim.bodies[b].x * k), px(ty + self.sim.bodies[b].y * k));
-        let focus = self.hover.or_else(|| self.selected.as_ref().and_then(|s| self.body_of.get(s).copied()));
+        let selected = self.selected_bubble();
+        let focus = self.hover.or(selected);
         let near = focus.map(|f| self.neighbours(f));
         let dim = |b: usize| near.as_ref().is_some_and(|n| !n.contains(&b));
-        let far = k < 0.55 && self.node_of.len() > 150;
+        let far = k < 0.55 && self.shown.nodes.len() > 150;
         let now = now_ms();
         let t = Instant::now();
         let mut scene = Scene::default();
@@ -822,7 +885,7 @@ impl Render for MapView {
         let hk = &self.hashes;
         for &BodyLink { from: s, to: tgt, kind } in &self.links {
             let (a, b) = (at(s), at(tgt));
-            let n = &g.nodes[self.node_of[s]];
+            let n = &self.shown.nodes[s];
             let lit = fades.get(hk[s].wrapping_mul(31) ^ hk[tgt] ^ 0xa, if near.is_some() && !focus_link(s, tgt) { 0.0 } else { 1.0 }, 1.0);
             let faded = |c: Rgba, op: f32| alpha(c, 0.12 + (op - 0.12) * lit);
             match kind {
@@ -859,17 +922,14 @@ impl Render for MapView {
 
         // Bubbles, then their titles: a title never covers another, the most important stays.
         let breath = (t.elapsed().as_secs_f32() + now as f32 / 1000.0 * std::f32::consts::TAU / 1.8).sin() * 0.5 + 0.5;
-        let mut order: Vec<usize> = (0..self.node_of.len()).collect();
+        let mut order: Vec<usize> = (0..self.shown.nodes.len()).collect();
         let prio = |b: usize| {
-            let n = &g.nodes[self.node_of[b]];
-            (Some(n.id.as_str()) == self.selected.as_deref()) as u32 * 1_000_000
-                + state::working(n) as u32 * 100_000
-                + n.live as u32 * 10_000
-                + self.subagents[b]
+            let n = &self.shown.nodes[b];
+            (Some(b) == selected) as u32 * 1_000_000 + state::working(n) as u32 * 100_000 + n.live as u32 * 10_000 + self.subagents[b]
         };
         order.sort_by_key(|&b| Reverse(prio(b)));
         for &b in order.iter().rev() {
-            let n = &g.nodes[self.node_of[b]];
+            let n = &self.shown.nodes[b];
             let agent = n.kind == NodeKind::Agent;
             if far && agent && !near.as_ref().is_some_and(|s| s.contains(&b)) {
                 continue;
@@ -886,7 +946,7 @@ impl Render for MapView {
                 _ if n.live => (mix(pc, rgb(0x0b0c12), 0.6), mix(pc, rgb(0xffffff), 0.7), 1.4, false),
                 _ => (mix(pc, rgb(0x0b0c12), 0.22), pc, 1.4, true),
             };
-            let selected = Some(n.id.as_str()) == self.selected.as_deref();
+            let selected = Some(b) == selected;
             if state::working(n) && !dim(b) {
                 scene.circles.push(Circle {
                     center: c,
@@ -935,13 +995,24 @@ impl Render for MapView {
                 let d = r * 0.71 + br * 0.45;
                 scene.badges.push(Badge { center: point(c.x + px(d), c.y + px(d)), radius: br, icon, opacity: op });
             }
+            if !self.shown.holds[b].is_empty() {
+                let size = r.max(9.0);
+                scene.counts.push(Label {
+                    at: point(c.x, c.y - px(size * 0.625)),
+                    text: self.shown.holds[b].len().to_string().into(),
+                    size,
+                    color: alpha(rgb(0xffffff), op),
+                    centered: true,
+                    weight: FontWeight::SEMIBOLD,
+                });
+            }
         }
 
         let mut kept: Vec<Bounds<Pixels>> = Vec::new();
         #[cfg(feature = "snapshot")]
         let mut spots: HashMap<usize, bool> = HashMap::new();
-        let cores: Vec<(usize, Bounds<Pixels>)> = (0..self.node_of.len())
-            .filter(|&b| g.nodes[self.node_of[b]].kind != NodeKind::Agent)
+        let cores: Vec<(usize, Bounds<Pixels>)> = (0..self.shown.nodes.len())
+            .filter(|&b| self.shown.nodes[b].kind != NodeKind::Agent)
             .map(|b| {
                 let (c, r) = (at(b), self.radius[b] * k);
                 (b, Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(r * 2.0), px(r * 2.0))))
@@ -949,7 +1020,7 @@ impl Render for MapView {
             .collect();
         let font_px = 10.5 * k.max(1.0);
         for &b in &order {
-            let n = &g.nodes[self.node_of[b]];
+            let n = &self.shown.nodes[b];
             if n.kind == NodeKind::Agent {
                 continue;
             }
@@ -989,7 +1060,7 @@ impl Render for MapView {
                 let y = if above { c.y - px(r + 3.0 + h) } else { c.y + px(r + 3.0) };
                 Bounds::new(point(c.x - px(width / 2.0), y), size(px(width), px(h)))
             };
-            let soft = n.live || Some(n.id.as_str()) == self.selected.as_deref();
+            let soft = n.live || Some(b) == selected;
             let free = |rect: &Bounds<Pixels>, ignore_cores: bool| {
                 !kept.iter().any(|k| k.intersects(rect)) && (ignore_cores || !cores.iter().any(|(o, cb)| *o != b && cb.intersects(rect)))
             };
@@ -1051,8 +1122,8 @@ impl Render for MapView {
         // Project names, faint, behind everything: only where no title or bubble is.
         {
             let mut seen = HashSet::new();
-            for b in 0..self.node_of.len() {
-                let n = &g.nodes[self.node_of[b]];
+            for b in 0..self.shown.nodes.len() {
+                let n = &self.shown.nodes[b];
                 if !state::is_session(n) || !seen.insert(n.project.clone()) || self.sim.bodies[b].ring {
                     continue;
                 }
@@ -1070,7 +1141,7 @@ impl Render for MapView {
         // Comets: a dot flies along the arc, then a ripple at the receiver.
         self.comets.retain(|c| c.started.elapsed() < COMET + RIPPLE);
         for c in &self.comets {
-            let (Some(&from), Some(&to)) = (self.body_of.get(&c.from), self.body_of.get(&c.to)) else { continue };
+            let (Some(&from), Some(&to)) = (self.shown.of.get(&c.from), self.shown.of.get(&c.to)) else { continue };
             let (a, b) = (at(from), at(to));
             let e = c.started.elapsed();
             if e < COMET {
@@ -1094,7 +1165,11 @@ impl Render for MapView {
         }
 
         let canvas_bounds = self.canvas.clone();
-        let tip = self.hover.map(|b| tip_at(self.mouse, state::node_tip(&g.nodes[self.node_of[b]], now)));
+        let tip = self.hover.map(|b| {
+            let held = self.shown.holds[b].len();
+            let count = (held > 0).then(|| format!("{held} {}", i18n::count("shell.stats.sessions", held as u64)));
+            tip_at(self.mouse, state::node_tip(&self.shown.nodes[b], now).children(count))
+        });
 
         // The id stays the English name whatever the language.
         let titles_seg = |id: &'static str, label: String, mode: Titles| {
@@ -1169,8 +1244,7 @@ impl Render for MapView {
                     if moved {
                         return;
                     }
-                    let id = m.hit(e.position).and_then(|b| m.graph.as_ref().map(|g| g.nodes[m.node_of[b]].id.clone()));
-                    m.selected = if id == m.selected { None } else { id };
+                    m.click(m.hit(e.position));
                     cx.emit(MapEvent::Select);
                     cx.notify();
                 }),
