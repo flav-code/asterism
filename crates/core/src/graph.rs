@@ -376,13 +376,21 @@ struct Titled {
 #[derive(Serialize)]
 struct Save<'a> {
     version: &'a str,
+    worktrees: HashMap<String, String>,
     transcripts: &'a Transcripts,
     usage: &'a Usage,
 }
 
+/// The part of a `Save` that any version can use: what git said of the worktrees, which may be deleted since.
+#[derive(Deserialize)]
+struct SavedByAny {
+    version: String,
+    #[serde(default)]
+    worktrees: HashMap<String, String>,
+}
+
 #[derive(Deserialize)]
 struct Saved {
-    version: String,
     transcripts: Transcripts,
     usage: Usage,
 }
@@ -392,7 +400,12 @@ impl Visualizer {
     /// False when it could not be written, which costs only that next read.
     pub fn save(&self, path: &Path) -> bool {
         let tmp = path.with_extension("tmp");
-        let save = Save { version: env!("CARGO_PKG_VERSION"), transcripts: &self.transcripts, usage: &self.usage };
+        let save = Save {
+            version: env!("CARGO_PKG_VERSION"),
+            worktrees: sessions::worktrees(),
+            transcripts: &self.transcripts,
+            usage: &self.usage,
+        };
         let written = fs::File::create(&tmp).ok().and_then(|f| {
             let mut out = std::io::BufWriter::new(f);
             serde_json::to_writer(&mut out, &save).ok()?;
@@ -408,11 +421,13 @@ impl Visualizer {
     /// sessions that never answered come and go all day.
     #[must_use]
     pub fn restore(path: &Path) -> Visualizer {
-        let saved = fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
-            .filter(|s| s.version == env!("CARGO_PKG_VERSION"));
-        let Some(mut s) = saved else { return Visualizer::default() };
+        let bytes = fs::read(path).unwrap_or_default();
+        let Ok(any) = serde_json::from_slice::<SavedByAny>(&bytes) else { return Visualizer::default() };
+        sessions::remember_worktrees(any.worktrees);
+        if any.version != env!("CARGO_PKG_VERSION") {
+            return Visualizer::default();
+        }
+        let Ok(mut s) = serde_json::from_slice::<Saved>(&bytes) else { return Visualizer::default() };
         let gone: Vec<PathBuf> = s.transcripts.files.keys().filter(|f| !f.exists()).cloned().collect();
         if gone.iter().any(|f| s.transcripts.files[f].tokens.total.n > 0) {
             return Visualizer::default();
@@ -841,6 +856,7 @@ pub fn follow(home: &Path, cache: Option<&Path>, mut send: impl FnMut(Arc<Graph>
     let (mut store, mut viz) = (DesktopStore::default(), cache.map_or_else(Visualizer::default, Visualizer::restore));
     // What the file on disk holds, as bytes of transcripts read, and when it was last written.
     let (mut kept, mut kept_at) = (viz.transcripts.read_bytes(), Instant::now() - SAVE_EVERY);
+    let mut worktrees = sessions::worktrees_known();
     let mut sys = System::new().expect("sysinfo supports this OS");
     // The usage last sent, and what it was made from: the replies counted and how far the reading was.
     let (mut usage, mut usage_of) = (Arc::new(UsageView::default()), None);
@@ -865,13 +881,14 @@ pub fn follow(home: &Path, cache: Option<&Path>, mut send: impl FnMut(Arc<Graph>
         if !send(Arc::new(graph), usage.clone()) {
             break;
         }
+        // A worktree git just named is saved at once: it can be deleted before the next launch.
+        let known = sessions::worktrees_known();
         if let Some(path) = cache
             && viz.ready
-            && kept_at.elapsed() >= SAVE_EVERY
-            && viz.transcripts.read_bytes() != kept
+            && (known != worktrees || (kept_at.elapsed() >= SAVE_EVERY && viz.transcripts.read_bytes() != kept))
         {
             viz.save(path);
-            (kept, kept_at) = (viz.transcripts.read_bytes(), Instant::now());
+            (kept, kept_at, worktrees) = (viz.transcripts.read_bytes(), Instant::now(), known);
         }
         std::thread::sleep(if usage.ready { Duration::from_secs(2) } else { Duration::from_millis(16) });
     }
@@ -1098,6 +1115,38 @@ mod tests {
         // A transcript that counted replies and is gone: the totals cannot be trusted, so nothing is restored.
         fs::remove_file(&file).unwrap();
         assert_eq!(Visualizer::restore(&cache).transcripts.read_bytes(), 0);
+
+        // Another version's file: only what git said of the worktrees is taken from it, and saved again.
+        let gone = home.join("pitwall/worktrees/shop/api-issue-7").to_str().unwrap().to_string();
+        fs::write(&cache, serde_json::json!({ "version": "0.0.1", "worktrees": { &gone: "api" }, "usage": 1 }).to_string()).unwrap();
+        let fourth = Visualizer::restore(&cache);
+        assert_eq!((fourth.transcripts.read_bytes(), sessions::project_of(&gone)), (0, "api".into()));
+        assert!(fourth.save(&cache));
+        let kept: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+        assert_eq!(kept["worktrees"][&gone], "api");
+        fs::remove_dir_all(&home).ok();
+    }
+
+    /// The first save comes before the sessions are named: the worktrees named after it are saved too.
+    #[test]
+    fn a_worktree_is_kept_as_soon_as_git_names_it() {
+        let home = std::env::temp_dir().join(format!("asterism-follow-test-{}", std::process::id()));
+        let (dir, worktree, cache) = (home.join(".claude/projects/-w"), home.join("w/issue-1"), home.join("history.json"));
+        for d in [&dir, &worktree] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(worktree.join(".git"), format!("gitdir: {}\n", home.join("app/.git/worktrees/issue-1").display())).unwrap();
+        let line = serde_json::json!({ "type": "user", "cwd": worktree, "entrypoint": "cli", "timestamp": "2026-11-08T10:00:00Z",
+            "message": { "role": "user", "content": "Fix the login page" } });
+        let reply = r#"{"type":"assistant","timestamp":"2026-11-08T10:01:00Z","message":{"content":[{"type":"text","text":"Done"}]}}"#;
+        fs::write(dir.join("aaa.jsonl"), format!("{line}\n{reply}\n")).unwrap();
+        let mut maps = 0;
+        follow(&home, Some(&cache), |_, _| {
+            maps += 1;
+            maps < 3
+        });
+        let kept: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+        assert_eq!(kept["worktrees"][worktree.to_str().unwrap()], "app");
         fs::remove_dir_all(&home).ok();
     }
 

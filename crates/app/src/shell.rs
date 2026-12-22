@@ -3,7 +3,7 @@
 use crate::dash::{DashEvent, DashView};
 use crate::glide::Glide;
 use crate::machine_view::MachineView;
-use crate::map::{MapEvent, MapView};
+use crate::map::{self, MapEvent, MapView};
 use crate::menus::Said;
 use crate::panel::{self, Panel, PanelEvent};
 use crate::seg::Seg;
@@ -2604,8 +2604,8 @@ impl Storage {
     }
 }
 
-/// The files of the map's layout: the one per range, and the single one of the first versions.
-const LAYOUT_FILES: [&str; 2] = ["positions-by-range.json", "positions.json"];
+/// The files of the map's layout: the one in use, and those that older versions left.
+const LAYOUT_FILES: [&str; 3] = [map::LAYOUT_FILE, "positions-by-range.json", "positions.json"];
 
 /// Whether a reset may remove files: always, except in a snapshot build that was not given its own folder
 /// (MDB_DATA_DIR), where the files are the real ones.

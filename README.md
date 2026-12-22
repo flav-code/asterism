@@ -103,6 +103,8 @@ It shows:
 - **Sessions** come from the files Claude Code keeps: the live-session registry (`~/.claude/sessions`), the desktop
   app's session files, and each transcript (a closed terminal session is only there: its first prompt titles it). These formats are internal and undocumented: they are only
   read, unknown fields are ignored and missing files are fine.
+- **Projects** are named after the session's folder. In a git worktree, it is the repository's name, read from the
+  worktree's `.git` file and kept once the worktree is deleted.
 - **Processes** are matched to a session by the registry's process id, else by `--resume <id>`, else by folder and
   start time. Everything under a session's process counts for it; a process that detached from it (its parent is
   now `launchd` or `init`) is matched by its folder.
@@ -116,7 +118,7 @@ It shows:
 Everything stays on the machine. The requests that leave it: now and then, the installed app asks GitHub for
 the latest Asterism release, to offer an update (`ASTERISM_NO_UPDATES=1` turns that off), and for the notes of the
 version that runs, after an update or when you open What's new. What Asterism read of your history (totals per
-day and model, each session's title and latest move) is kept in `history.json` next to its settings, so the next
+day and model, each session's title and latest move, each worktree's repository) is kept in `history.json` next to its settings, so the next
 launch reads only what is new: delete it and the history is read again. Other machines you add
 are reached over SSH, and only what their agent reads comes back. It never reads process environments, masks anything in a command line that looks
 like a secret (tokens, keys, passwords, `Authorization` headers, credentials in URLs), shows your home folder as
