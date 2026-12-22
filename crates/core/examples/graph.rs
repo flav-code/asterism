@@ -1,15 +1,13 @@
 //! The map and usage on this machine, to compare with other tools: `cargo run --release -p asterism-core --example graph`.
 //! With a file name after it, what was read is restored from that file first and kept in it at the end.
-use asterism_core::{desktop::DesktopStore, graph::Visualizer};
-use std::collections::{BTreeMap, HashSet};
+use asterism_core::{desktop::DesktopStore, graph::Visualizer, host::HostSampler};
+use std::collections::BTreeMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn main() {
     #[allow(deprecated)]
     let home = std::env::home_dir().unwrap();
-    let mut sys = sysinfo::System::new().unwrap();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    let live: HashSet<u32> = sys.processes().keys().map(|p| p.as_u32()).collect();
+    let procs = HostSampler::default().programs();
     let cache = std::env::args().nth(1).map(std::path::PathBuf::from);
     let t = Instant::now();
     let (mut store, mut viz) = (DesktopStore::default(), cache.as_deref().map_or_else(Visualizer::default, Visualizer::restore));
@@ -20,7 +18,7 @@ fn main() {
     let graph = loop {
         let t = Instant::now();
         let desktop = store.refresh(&home);
-        let g = viz.build(&home, &desktop, &live, now());
+        let g = viz.build(&home, &desktop, &procs, now());
         builds += 1;
         let u = viz.usage_view();
         if builds <= 2 || u.ready {
@@ -39,7 +37,7 @@ fn main() {
     let _ = graph;
     let t = Instant::now();
     let desktop = store.refresh(&home);
-    let graph = viz.build(&home, &desktop, &live, now()); // every session's transcript, now that all were read once
+    let graph = viz.build(&home, &desktop, &procs, now()); // every session's transcript, now that all were read once
     println!("a build once ready: {:?}", t.elapsed());
     let mut ids = BTreeMap::new();
     for m in &graph.messages {

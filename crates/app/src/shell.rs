@@ -15,13 +15,14 @@ use crate::ui::{blue, green, red}; // over gpui's colors of the same names
 use crate::update;
 use asterism_core::graph::{Graph, Msg, MsgKind, Node, NodeKind, UsageView};
 use asterism_core::i18n;
+use asterism_core::running::StartedBy;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use rust_i18n::t;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(feature = "snapshot")]
@@ -163,6 +164,9 @@ pub struct Shell {
     feed_scroll: Glide,
     project_menu: bool,
     range_menu: bool,
+    /// What runs now, under its number.
+    running_menu: bool,
+    running_scroll: Glide,
     /// The settings window, and what a check for updates from it found (title, detail, whether it failed).
     settings_open: bool,
     settings_page: SettingsPage,
@@ -341,6 +345,8 @@ impl Shell {
             feed_scroll: Glide::default(),
             project_menu: false,
             range_menu: false,
+            running_menu: false,
+            running_scroll: Glide::default(),
             settings_open: false,
             settings_page: SettingsPage::Language,
             settings_focus: cx.focus_handle(),
@@ -635,7 +641,7 @@ impl Shell {
                     .border_color(rgba(0xffffff1f))
                     .shadow_lg()
                     .on_mouse_down_out(cx.listener(move |s, _, _, cx| {
-                        (s.project_menu, s.range_menu) = (false, false);
+                        (s.project_menu, s.range_menu, s.running_menu) = (false, false, false);
                         s.menu_closed = Some((closed, Instant::now()));
                         cx.notify();
                     }))
@@ -686,6 +692,94 @@ impl Shell {
                     })),
             )
             .children(range_menu);
+        // How many sessions run on this computer: no filter changes it, and it is there on every tab.
+        let width = f32::from(window.viewport_size().width);
+        let labels = labels_extra(window);
+        let running = self.graph.as_ref().map(|g| {
+            let open = state::open(g);
+            let (here, elsewhere): (Vec<&Node>, Vec<&Node>) = open.into_iter().partition(|n| n.runs_here());
+            let color = |n: &Node| if state::working(n) { amber() } else { green() };
+            let menu = self.running_menu.then(|| {
+                let row = || div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(5.0)).text_size(px(12.0));
+                let ruled = || div().mt(px(4.0)).pt(px(4.0)).border_t_1().border_color(line());
+                let origins = [StartedBy::Terminal, StartedBy::Desktop, StartedBy::Print, StartedBy::Other].into_iter().filter_map(|by| {
+                    let of: Vec<&&Node> = here.iter().filter(|n| n.started_by == Some(by)).collect();
+                    let busy = of.iter().filter(|n| state::working(n)).count();
+                    (by != StartedBy::Other || !of.is_empty()).then(|| {
+                        row()
+                            .child(div().flex_1().child(started_by_label(by)))
+                            .when(busy > 0, |d| {
+                                d.child(div().text_color(amber()).child(t!("shell.running.working", n = busy).into_owned()))
+                            })
+                            .child(div().min_w(px(16.0)).text_right().font_weight(FontWeight::SEMIBOLD).child(of.len().to_string()))
+                    })
+                });
+                let sessions = here.iter().map(|n| {
+                    let id = n.id.clone();
+                    let about = [Some(clip(&n.project, 18)), n.started_by.map(started_by_label)];
+                    item(format!("running-{id}"), false)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(dot(color(n)))
+                        .child(div().flex_1().min_w_0().truncate().child(n.title.clone()))
+                        .child(div().flex_none().text_color(muted()).child(about.into_iter().flatten().collect::<Vec<_>>().join(" · ")))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.running_menu = false;
+                            s.select(Some(id.clone()), cx);
+                            s.set_tab(Tab::Map, cx);
+                        }))
+                });
+                let list = div()
+                    .id("running-list")
+                    .max_h(px(300.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.running_scroll.handle)
+                    .children(sessions)
+                    .child(self.running_scroll.driver());
+                let mut machines: BTreeMap<&str, usize> = BTreeMap::new();
+                for n in &elsewhere {
+                    *machines.entry(&n.machine).or_default() += 1;
+                }
+                let machines = machines.into_iter().map(|(name, n)| {
+                    row()
+                        .child(crate::icons::line(IconName::Server, muted(), 12.0))
+                        .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(n.to_string()))
+                });
+                let menu = div()
+                    .w(px(380.0))
+                    .children(origins)
+                    .when(!here.is_empty(), |d| d.child(ruled().child(list)))
+                    .when(!elsewhere.is_empty(), |d| d.child(ruled().children(machines)));
+                popup("running-menu", menu, "running")
+            });
+            let lit = here.first().map_or(faint(), |n| color(n));
+            div()
+                .relative()
+                .flex_shrink_0()
+                .child(
+                    ctl("running", self.running_menu)
+                        .child(dot(lit))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(here.len().to_string()))
+                        .when(width >= NARROW + labels, |d| {
+                            d.child(div().text_color(muted()).child(t!("shell.running.label").into_owned()))
+                        })
+                        .child(div().text_color(muted()).child("▾"))
+                        .when(!self.running_menu, |d| {
+                            d.tooltip(|_, cx| {
+                                let (title, detail) = (t!("shell.running.tip").into_owned(), t!("shell.running.tip_sub").into_owned());
+                                cx.new(|_| Tip { title, detail }).into()
+                            })
+                        })
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.running_menu = !s.running_menu && s.reopens("running");
+                            s.menu_opens += 1;
+                            cx.notify();
+                        })),
+                )
+                .children(menu)
+        });
         let stats = self.graph.as_ref().filter(|_| wide).map(|g| {
             let v = state::visible(g, &self.filters, now_ms());
             let sessions = v.nodes.iter().filter(|&&i| state::is_session(&g.nodes[i])).count();
@@ -798,8 +892,8 @@ impl Shell {
         let replaying = self.replay.is_some();
         // The tabs come first and never move; the window's title already names the app. When the window is too
         // narrow for one row, the map's controls go to a second row, which wraps again if it must.
-        let one_row = !map_tab || f32::from(window.viewport_size().width) >= 900.0 + labels_extra(window);
-        let narrow = f32::from(window.viewport_size().width) < NARROW;
+        let one_row = !map_tab || width >= 980.0 + labels;
+        let narrow = width < NARROW;
         let panel_on = if narrow { self.panel_narrow_open } else { self.panel_open };
         let controls: Vec<AnyElement> = if map_tab {
             vec![
@@ -841,6 +935,7 @@ impl Shell {
             .items_center()
             .gap(px(12.0))
             .child(tabs)
+            .children(running)
             .children(stats.filter(|_| map_tab))
             // The loader lies in the free room after the tabs and counters, cut to it when the window is narrow.
             .child(div().flex_1().min_w_0().self_stretch().relative().overflow_hidden().children(self.loader()));
@@ -2191,6 +2286,17 @@ fn labels_extra(window: &mut Window) -> f32 {
             - text_w(window, t!(key, locale = "en").into_owned(), 12.0, FontWeight::NORMAL);
     }
     extra.max(0.0)
+}
+
+/// What started a session, in words.
+fn started_by_label(by: StartedBy) -> String {
+    match by {
+        StartedBy::Terminal => t!("shell.running.terminal"),
+        StartedBy::Desktop => t!("shell.running.desktop"),
+        StartedBy::Print => t!("shell.running.print"),
+        StartedBy::Other => t!("shell.running.other"),
+    }
+    .into_owned()
 }
 
 /// "18:32".
