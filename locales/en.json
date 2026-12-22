@@ -51,6 +51,16 @@
         "other": "subagents"
       }
     },
+    "running": {
+      "label": "running",
+      "tip": "Agent sessions running on this computer",
+      "tip_sub": "Whatever the range, the project and the search.",
+      "terminal": "Terminal",
+      "desktop": "Desktop app",
+      "print": "Print mode (-p)",
+      "other": "Other",
+      "working": "%{n} working"
+    },
     "all_projects": "All projects",
     "archived": "Archived",
     "subagents": "Subagents",

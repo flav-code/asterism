@@ -1,8 +1,12 @@
 //! The session map: every session (desktop, terminal, subagent, or only named by a message), who started or forked
 //! whom, and every message they sent each other. Plus token usage over every transcript, read in the background.
+use crate::attribute::norm_path;
 use crate::desktop::{DesktopSession, DesktopStore};
+use crate::host::{HostSampler, Proc};
+use crate::running::{self, StartedBy};
 use crate::sessions;
-use crate::transcripts::{Move, Transcripts};
+use crate::text;
+use crate::transcripts::{Move, Transcript, Transcripts};
 use crate::usage::{self, Biggest, DayKey, PRICES, Totals, Usage};
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -23,6 +27,9 @@ const SCAN_DAYS: u64 = 14;
 /// within a fraction of a second, then more each build.
 const FIRST_READ: u64 = 8 << 20;
 const READ_BUDGET: u64 = 96 << 20;
+/// How old an agent process must be to count without a registry file: a session writes its own as it starts, and a
+/// `claude --version` is over by then.
+const UNLISTED_AFTER_MS: u64 = 4000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -93,6 +100,23 @@ pub struct Node {
     /// The machine it runs on, as named in the settings; empty for this computer.
     #[serde(default)]
     pub machine: String,
+    /// What started it, for a session that runs; none from a machine whose Asterism does not say it yet.
+    #[serde(default)]
+    pub started_by: Option<StartedBy>,
+}
+
+impl Node {
+    /// A session that runs now. Subagents are none: they run inside their session's process.
+    #[must_use]
+    pub fn runs(&self) -> bool {
+        self.live && matches!(self.kind, NodeKind::Desktop | NodeKind::Cli)
+    }
+
+    /// One that runs on this computer: what the header and the panel count.
+    #[must_use]
+    pub fn runs_here(&self) -> bool {
+        self.runs() && self.machine.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -256,6 +280,7 @@ struct Registered {
     status: Option<String>,
     status_at: u64,
     host: Option<String>,
+    entrypoint: Option<String>,
     names: Vec<String>,
     socket: Option<String>,
     bridge: Option<String>,
@@ -279,6 +304,7 @@ fn registry(home: &Path) -> Vec<Registered> {
                 status: s("status"),
                 status_at: u("statusUpdatedAt"),
                 host: s("hostSessionId"),
+                entrypoint: s("entrypoint"),
                 names,
                 socket: s("messagingSocketPath"),
                 bridge: s("bridgeSessionId"),
@@ -344,6 +370,7 @@ fn node(id: &str, kind: NodeKind, title: &str, project: &str) -> Node {
         now: None,
         tok: None,
         pid: None,
+        started_by: None,
     }
 }
 
@@ -485,9 +512,30 @@ impl Visualizer {
         self.usage.trim_minutes(now_ms);
     }
 
-    /// The map now: a node per session and subagent, the edges between them and their messages. `live` holds the pids
-    /// of the sessions that run.
-    pub fn build(&mut self, home: &Path, desktop: &[DesktopSession], live: &HashSet<u32>, now_ms: u64) -> Graph {
+    /// The transcript of a session, as far as it was read.
+    fn transcript(&self, session: &str) -> Option<&Transcript> {
+        self.transcripts.files.get(self.index.get(session)?)
+    }
+
+    /// The session of an agent process the registry does not list: the one its command line names, else the one whose
+    /// transcript began in its folder just after it started. `taken` says which sessions already have a process.
+    fn session_of(&self, p: &Proc, taken: impl Fn(&str) -> bool) -> Option<String> {
+        if let Some(id) = text::resume_of(&p.cmd).filter(|_| !p.cmd.contains("--fork-session")) {
+            return Some(id.to_string()).filter(|id| !taken(id));
+        }
+        let (from, folder) = (p.start * 1000, norm_path(p.cwd.as_deref()?));
+        self.index
+            .keys()
+            .filter_map(|id| Some((id, self.transcript(id)?)))
+            .filter(|(_, t)| (from..from + 300_000).contains(&t.started) && t.cwd.as_deref().is_some_and(|c| norm_path(c) == folder))
+            .filter(|(id, _)| !taken(id))
+            .min_by_key(|(_, t)| t.started)
+            .map(|(id, _)| id.clone())
+    }
+
+    /// The map now: a node per session and subagent, the edges between them and their messages. `procs` are the
+    /// processes of this machine: they say which sessions run.
+    pub fn build(&mut self, home: &Path, desktop: &[DesktopSession], procs: &[Proc], now_ms: u64) -> Graph {
         self.list(home);
         let mut nodes: HashMap<String, Node> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
@@ -542,10 +590,23 @@ impl Visualizer {
             nodes.insert(d.id.clone(), n);
         }
 
-        for r in registry(home) {
+        let registry = registry(home);
+        let (listed, unlisted): (Vec<_>, Vec<_>) =
+            running::agents(procs, &registry.iter().map(|r| (r.pid, r.started)).collect()).into_iter().partition(|(_, listed)| *listed);
+        let listed: HashMap<u32, &Proc> = listed.into_iter().map(|(p, _)| (p.pid, p)).collect();
+        for r in registry {
+            let runs = listed.get(&r.pid).map(|p| {
+                let said = r.entrypoint.clone().or_else(|| self.transcript(&r.session)?.entrypoint.clone());
+                running::started_by(said.as_deref().or(r.host.as_deref().map(|_| "claude-desktop")), p.prints)
+            });
             // Started by a desktop app: its session's id. Where that app doesn't run (a server it reaches over SSH),
-            // the same id still names it, so the computer that shows both maps sees one session.
-            let id = r.host.clone().filter(|h| nodes.contains_key(h) || desktop.is_empty()).unwrap_or_else(|| format!("cli:{}", r.session));
+            // the same id still names it, so the computer that shows both maps sees one session. A print mode run is
+            // never the app's: it is a session of its own, whatever its shell inherited.
+            let id = r
+                .host
+                .clone()
+                .filter(|h| runs != Some(StartedBy::Print) && (nodes.contains_key(h) || desktop.is_empty()))
+                .unwrap_or_else(|| format!("cli:{}", r.session));
             let n = nodes.entry(id.clone()).or_insert_with(|| {
                 order.push(id.clone());
                 let mut n = node(
@@ -566,8 +627,8 @@ impl Visualizer {
             if let Some(s) = &r.socket {
                 by_socket.insert(s.clone(), id.clone());
             }
-            if live.contains(&r.pid) {
-                n.live = true;
+            if runs.is_some() {
+                (n.live, n.started_by) = (true, runs);
                 n.status = r.status.clone().unwrap_or_else(|| "idle".into());
                 n.status_at = r.status_at;
                 n.pid = Some(r.pid);
@@ -594,6 +655,40 @@ impl Visualizer {
             nodes.insert(nid.clone(), n);
             cli.insert(nid.clone(), vec![id.clone()]);
             cli_to_node.insert(id.clone(), nid);
+        }
+
+        // Agents that run without a registry file: an older version's, or one that keeps its files in another folder.
+        for (p, _) in unlisted {
+            let started = p.start * 1000;
+            if now_ms.saturating_sub(started) < UNLISTED_AFTER_MS {
+                continue;
+            }
+            let node_of = |session: &str| cli_to_node.get(session).cloned().unwrap_or_else(|| format!("cli:{session}"));
+            let session = self.session_of(p, |s| nodes.get(&node_of(s)).is_some_and(|n| n.live));
+            let id = session.as_deref().map_or_else(|| format!("pid:{}", p.pid), node_of);
+            let read = session.as_deref().and_then(|s| self.transcript(s));
+            let n = nodes.entry(id.clone()).or_insert_with(|| {
+                order.push(id.clone());
+                let title = read.and_then(|t| t.title.clone().or_else(|| t.prompt.clone()));
+                let title = title.unwrap_or_else(|| t!("core.cli_session_pid", pid = p.pid).into_owned());
+                let mut n = node(&id, NodeKind::Cli, &title, &sessions::project_of(p.cwd.as_deref().unwrap_or("?")));
+                (n.cwd, n.created_at, n.last_at) = (p.cwd.clone(), started, started);
+                n
+            });
+            let said = read.and_then(|t| t.entrypoint.as_deref()).or((n.kind == NodeKind::Desktop).then_some("claude-desktop"));
+            let by = running::started_by(said, p.prints);
+            (n.live, n.pid, n.started_by) = (true, Some(p.pid), Some(by));
+            // Nothing says its status: it works until its last move is an answer. A print mode run that has not moved
+            // yet is at work on its prompt.
+            // shortcut: a tool call that was interrupted looks like one that runs, until a registry file is found for it.
+            let works = read.and_then(|t| t.last.as_ref()).map_or(by == StartedBy::Print, |m| m.tool != "reply");
+            n.status = if works { "busy" } else { "idle" }.into();
+            if let Some(s) = session
+                && !cli_to_node.contains_key(&s)
+            {
+                cli.entry(id.clone()).or_default().push(s.clone());
+                cli_to_node.insert(s, id);
+            }
         }
 
         // Titles name sessions in messages; on a clash the live, most recent one wins (it is set last).
@@ -860,12 +955,11 @@ pub fn read_again() {
 /// every 2 s. `send` gets each map with the latest usage, and returns false to stop. With a `cache` file, what was
 /// read is kept there and the next call starts from it.
 pub fn follow(home: &Path, cache: Option<&Path>, mut send: impl FnMut(Arc<Graph>, Arc<UsageView>) -> bool) {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     let (mut store, mut viz) = (DesktopStore::default(), cache.map_or_else(Visualizer::default, Visualizer::restore));
     // What the file on disk holds, as bytes of transcripts read, and when it was last written.
     let (mut kept, mut kept_at) = (viz.transcripts.read_bytes(), Instant::now() - SAVE_EVERY);
     let mut worktrees = sessions::worktrees_known();
-    let mut sys = System::new().expect("sysinfo supports this OS");
+    let mut host = HostSampler::default();
     // The usage last sent, and what it was made from: the replies counted and how far the reading was.
     let (mut usage, mut usage_of) = (Arc::new(UsageView::default()), None);
     loop {
@@ -875,11 +969,10 @@ pub fn follow(home: &Path, cache: Option<&Path>, mut send: impl FnMut(Arc<Graph>
             }
             (viz, kept, kept_at, usage_of) = (Visualizer::default(), 0, Instant::now() - SAVE_EVERY, None);
         }
-        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-        let live: HashSet<u32> = sys.processes().keys().map(|p| p.as_u32()).collect();
+        let procs = host.programs();
         let desktop = store.refresh(home);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        let graph = viz.build(home, &desktop, &live, now);
+        let graph = viz.build(home, &desktop, &procs, now);
         // The usage also says how far the reading is, so it is made again when that moves and not only when a reply
         // is counted: a reading can end on transcripts that count none, and would never be said to be over.
         let made_of = Some((viz.usage.version, viz.scanned, viz.ready));
@@ -910,8 +1003,18 @@ pub fn merge_graphs(local: &Graph, others: &[(&str, &Graph)]) -> Graph {
     let mut ids: HashSet<String> = g.nodes.iter().map(|n| n.id.clone()).collect();
     let mut msg_ids: HashSet<String> = g.messages.iter().map(|m| m.id.clone()).collect();
     for &(name, og) in others {
-        // Sessions named only by a message get their id from that name: two machines can use the same one.
-        let id = |id: &str| id.strip_prefix("ghost:").map_or_else(|| id.to_string(), |rest| format!("ghost:{name}/{rest}"));
+        // Sessions named only by a message or a process get their id from it: two machines can use the same one.
+        let id = |id: &str| match id.split_once(':') {
+            Some((kind @ ("ghost" | "pid"), rest)) => format!("{kind}:{name}/{rest}"),
+            _ => id.to_string(),
+        };
+        // One the desktop app reaches there over SSH is on this map already, but only that machine knows it runs.
+        for n in og.nodes.iter().filter(|n| n.runs()) {
+            if let Some(mine) = g.nodes.iter_mut().find(|m| m.id == n.id && !m.machine.is_empty() && !m.live) {
+                (mine.live, mine.pid, mine.started_by, mine.machine) = (true, n.pid, n.started_by, name.to_string());
+                (mine.status, mine.status_at, mine.now) = (n.status.clone(), n.status_at, n.now.clone());
+            }
+        }
         let added: HashSet<String> = og.nodes.iter().map(|n| id(&n.id)).filter(|i| !ids.contains(i)).collect();
         for n in og.nodes.iter().filter(|n| added.contains(&id(&n.id))) {
             g.nodes.push(Node { id: id(&n.id), parent: n.parent.as_deref().map(id), machine: name.to_string(), ..n.clone() });
@@ -966,6 +1069,11 @@ pub fn merge_usage(local: &UsageView, others: &[&UsageView]) -> UsageView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process that started a minute before the builds below.
+    fn agent(pid: u32, cmd: &str) -> Proc {
+        Proc { pid, ppid: 1, start: 1_799_999_940, cmd: cmd.into(), cwd: Some("/srv/api".into()), ..Proc::default() }
+    }
 
     #[test]
     fn message_targets() {
@@ -1033,6 +1141,113 @@ mod tests {
         assert_eq!(u.first, 20);
     }
 
+    /// The header's number: each agent process that is a session, with what started it, whether or not the registry
+    /// has a file about it.
+    #[test]
+    fn running_sessions_come_from_the_processes() {
+        let home = std::env::temp_dir().join(format!("asterism-running-test-{}", std::process::id()));
+        let (sessions, projects) = (home.join(".claude/sessions"), home.join(".claude/projects/-srv-api"));
+        for d in [&sessions, &projects] {
+            fs::create_dir_all(d).unwrap();
+        }
+        const NOW: u64 = 1_800_000_000_000;
+        let file = |pid: u32, entrypoint: &str, host: Option<&str>, started: u64| {
+            let entry = serde_json::json!({ "pid": pid, "sessionId": format!("s{pid}"), "cwd": "/srv/api", "status": "busy",
+                "entrypoint": entrypoint, "hostSessionId": host, "startedAt": started });
+            fs::write(sessions.join(format!("{pid}.json")), entry.to_string()).unwrap();
+        };
+        file(10, "cli", None, NOW - 59_000);
+        file(11, "claude-desktop", Some("local_a"), NOW - 59_000);
+        file(12, "sdk-cli", None, NOW - 59_000);
+        file(13, "claude-vscode", None, NOW - 59_000);
+        // started by the shell of 11, and it says so: still a session of its own
+        file(14, "claude-desktop", Some("local_a"), NOW - 59_000);
+        // the process is gone; the pid went to another program, then to another agent
+        file(20, "cli", None, NOW - 59_000);
+        file(21, "cli", None, NOW - 9_000_000);
+        file(22, "cli", None, NOW - 9_000_000);
+        // two transcripts of agents without a file: one is answering, the other's last move is its answer
+        let named = "0404acf9-4d7f-436d-99f9-17995b3e8077";
+        let user = |text: &str, cwd: &str| {
+            serde_json::json!({ "type": "user", "cwd": cwd, "entrypoint": "sdk-cli", "timestamp": "2027-01-15T07:59:02Z",
+                "message": { "content": text } })
+        };
+        let call = r#"{"type":"assistant","timestamp":"2027-01-15T07:59:10Z","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#;
+        let reply = r#"{"type":"assistant","timestamp":"2027-01-15T07:59:10Z","message":{"content":[{"type":"text","text":"Done"}]}}"#;
+        fs::write(projects.join(format!("{named}.jsonl")), format!("{}\n{call}\n", user("Fix the login page", "/srv/web"))).unwrap();
+        fs::write(projects.join("found.jsonl"), format!("{}\n{reply}\n", user("Say hello", "/srv/api"))).unwrap();
+
+        let print = |pid: u32, cmd: &str| Proc { prints: true, ..agent(pid, cmd) };
+        let mut procs = vec![
+            agent(10, "claude"),
+            agent(11, "/Users/me/Library/Application Support/Claude/claude-code/2.1.0/claude.app/Contents/MacOS/claude --verbose"),
+            print(12, "claude -p hello"),
+            agent(13, "/home/me/.vscode/extensions/claude/claude --verbose"),
+            print(14, "claude -p hello"),
+            agent(21, "vim /home/me/.claude/notes.md"),
+            print(22, &format!("claude -p --session-id {named}")),
+            agent(30, "claude"),
+            Proc { cwd: Some("/srv/other".into()), ..print(31, "claude -p hello") },
+            // just started: its registry file may be on its way
+            Proc { start: NOW / 1000 - 1, ..agent(32, "claude") },
+        ];
+        let desktop = [DesktopSession { id: "local_a".into(), title: "Ship it".into(), cli: Some("s11".into()), ..Default::default() }];
+        let mut viz = Visualizer::default();
+        viz.build(&home, &desktop, &procs, NOW); // the first build reads the transcripts
+        let g = viz.build(&home, &desktop, &procs, NOW);
+        let found = |g: &Graph| -> Vec<(String, StartedBy, String)> {
+            let mut v: Vec<_> =
+                g.nodes.iter().filter(|n| n.runs_here()).map(|n| (n.id.clone(), n.started_by.unwrap(), n.status.clone())).collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        let named_node = format!("cli:{named}");
+        let want = [
+            (named_node.as_str(), StartedBy::Print, "busy"),
+            ("cli:found", StartedBy::Print, "idle"),
+            ("cli:s10", StartedBy::Terminal, "busy"),
+            ("cli:s12", StartedBy::Print, "busy"),
+            ("cli:s13", StartedBy::Other, "busy"),
+            ("cli:s14", StartedBy::Print, "busy"),
+            ("local_a", StartedBy::Desktop, "busy"),
+            ("pid:31", StartedBy::Print, "busy"),
+        ];
+        assert_eq!(found(&g), want.map(|(id, by, status)| (id.to_string(), by, status.to_string())));
+        let title = |id: &str| g.nodes.iter().find(|n| n.id == id).map(|n| (n.title.as_str(), n.project.as_str()));
+        assert_eq!((title(&named_node), title("pid:31").map(|t| t.1)), (Some(("Fix the login page", "web")), Some("other")));
+        // no command line, which can hold a prompt, leaves this module
+        assert!(!serde_json::to_string(&g).unwrap().contains("claude -p"));
+
+        // one ends, its registry file still there: one less at the next build
+        procs.retain(|p| p.pid != 12);
+        let after = found(&viz.build(&home, &desktop, &procs, NOW));
+        assert_eq!((after.len(), after.iter().any(|n| n.0 == "cli:s12")), (want.len() - 1, false));
+        fs::remove_dir_all(&home).ok();
+    }
+
+    /// Another machine's sessions run there, not here, even when its Asterism is older and does not say what started
+    /// them; one the desktop app reaches there over SSH runs there too.
+    #[test]
+    fn other_machines_do_not_count_here() {
+        use crate::remote::{Frame, Mirror};
+        let live = |id: &str| Node { live: true, status: "busy".into(), ..node(id, NodeKind::Cli, "A", "p") };
+        let mut old = serde_json::to_value([live("cli:b"), live("pid:7"), live("local_a")]).unwrap();
+        for n in old.as_array_mut().unwrap() {
+            assert!(n.as_object_mut().unwrap().remove("started_by").is_some());
+        }
+        let frame = serde_json::json!({ "map": { "nodes": { "set": old }, "edges": {}, "messages": {} } });
+        let mut mirror = Mirror::default();
+        mirror.apply(serde_json::from_value::<Frame>(frame).unwrap());
+
+        let reached = Node { machine: "10.0.0.2".into(), ..node("local_a", NodeKind::Desktop, "Ship it", "p") };
+        let local = Graph { nodes: vec![live("cli:a"), live("pid:7"), reached], ..Graph::default() };
+        let g = merge_graphs(&local, &[("vps", &mirror.graph)]);
+        let ids = |here: bool| g.nodes.iter().filter(|n| n.runs() && n.runs_here() == here).map(|n| n.id.as_str()).collect::<Vec<_>>();
+        assert_eq!((ids(true), ids(false)), (vec!["cli:a", "pid:7"], vec!["local_a", "cli:b", "pid:vps/7"]));
+        assert!(g.nodes.iter().filter(|n| !n.runs_here()).all(|n| n.machine == "vps" && n.started_by.is_none()));
+        assert_eq!(g.nodes[2].title, "Ship it");
+    }
+
     /// On a server the desktop app reaches over SSH, a session it started keeps the desktop session's id.
     #[test]
     fn a_desktop_session_on_a_server_keeps_its_id() {
@@ -1043,7 +1258,7 @@ mod tests {
         };
         fs::write(home.join(".claude/sessions/7.json"), entry(7, Some("local_abc"))).unwrap();
         fs::write(home.join(".claude/sessions/8.json"), entry(8, None)).unwrap();
-        let g = Visualizer::default().build(&home, &[], &HashSet::from([7, 8]), 1_800_000_000_000);
+        let g = Visualizer::default().build(&home, &[], &[agent(7, "claude"), agent(8, "claude")], 1_800_000_000_000);
         let mut ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
         ids.sort();
         assert_eq!(ids, ["cli:s8", "local_abc"]);
@@ -1093,8 +1308,8 @@ mod tests {
         fs::write(&file, reply("msg_1", 100)).unwrap();
         let now = 1_800_000_000_000;
         let read = |viz: &mut Visualizer| {
-            viz.build(&home, &[], &HashSet::new(), now);
-            viz.build(&home, &[], &HashSet::new(), now);
+            viz.build(&home, &[], &[], now);
+            viz.build(&home, &[], &[], now);
             let u = viz.usage_view();
             (u.ready, u.days.iter().map(|d| d.t.o).sum::<u64>(), viz.transcripts.read_bytes())
         };
@@ -1177,8 +1392,8 @@ mod tests {
         fs::write(dir.join("bbb.jsonl"), "{\"type\":\"system\"}\n").unwrap();
         fs::write(dir.join("ccc.jsonl"), [user("claude-desktop", "Deleted session"), reply.into()].join("\n") + "\n").unwrap();
         let mut viz = Visualizer::default();
-        viz.build(&home, &[], &HashSet::new(), 1_800_000_000_000); // the first build reads the files
-        let g = viz.build(&home, &[], &HashSet::new(), 1_800_000_000_000);
+        viz.build(&home, &[], &[], 1_800_000_000_000); // the first build reads the files
+        let g = viz.build(&home, &[], &[], 1_800_000_000_000);
         let found: Vec<(&str, &str, &str, bool)> =
             g.nodes.iter().map(|n| (n.id.as_str(), n.title.as_str(), n.project.as_str(), n.live)).collect();
         assert_eq!(found, [("cli:aaa", "Fix the login page", "api", false)]);

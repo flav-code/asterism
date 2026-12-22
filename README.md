@@ -86,6 +86,9 @@ MDB_SNAPSHOT=window.png MDB_TAB=map cargo run --release -p asterism --features s
 
 It shows:
 
+- **How many sessions run now**, next to the tabs: every agent session of this computer, whatever the range, the
+  project and the search. A click splits them by what started them (a terminal, the desktop app, print mode with `-p`,
+  something else), lists them, and says how many run on each other machine.
 - **The machine:** CPU, memory used (as Activity Monitor counts it), compressed memory, swap and its traffic,
   memory pressure.
 - **Who uses it:** each agent session with everything it started (containers included), the Docker VM, each app,
@@ -109,6 +112,10 @@ It shows:
   how many they are; a click unfolds it, another folds it. The issue comes from the session's name, as in
   `pitwall #12 Builder · …`; a session whose name gives none goes with those of its worktree. The project menu turns
   this off.
+- **What runs now** comes from the processes: each agent process counts once, with or without a file in the registry,
+  a print mode run started by another session too. The desktop app's windows, helpers and launchers do not count, nor
+  do subagents, which run inside their session. What started it is the `entrypoint` in its registry file or transcript;
+  `-p` or `--print` on its command line comes first.
 - **Processes** are matched to a session by the registry's process id, else by `--resume <id>`, else by folder and
   start time. Everything under a session's process counts for it; a process that detached from it (its parent is
   now `launchd` or `init`) is matched by its folder.
