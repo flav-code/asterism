@@ -556,12 +556,9 @@ enum Hover {
     Cell { row: usize, hour: usize },
 }
 
-/// The data, range, metric, minute and language a `Dash` was worked out for.
-/// What a computed `Dash` was made from: computed again only when one of these changes.
+/// What a computed `Dash` was made from, besides the usage: computed again only when one of these or the usage changes.
 #[derive(PartialEq)]
 struct DashKey {
-    /// The usage's address: a new one is new data.
-    usage: usize,
     range: Range,
     metric: Metric,
     /// The live chart moves each minute.
@@ -573,6 +570,7 @@ pub struct DashView {
     usage: Option<Arc<UsageView>>,
     range: Range,
     metric: Metric,
+    /// Computed from `usage`: emptied when that changes.
     cache: Option<(DashKey, Rc<Dash>)>,
     scroll: Glide,
     bars: Rc<Cell<Bounds<Pixels>>>,
@@ -641,19 +639,16 @@ impl DashView {
     }
 
     pub fn set_usage(&mut self, u: Arc<UsageView>, cx: &mut Context<Self>) {
+        if self.usage.as_ref().is_none_or(|last| !Arc::ptr_eq(last, &u)) {
+            self.cache = None;
+        }
         self.usage = Some(u);
         cx.notify();
     }
 
     fn dash(&mut self) -> Option<Rc<Dash>> {
         let u = self.usage.clone()?;
-        let key = DashKey {
-            usage: Arc::as_ptr(&u) as usize,
-            range: self.range,
-            metric: self.metric,
-            minute: now_ms() / 60_000,
-            language: asterism_core::i18n::current(),
-        };
+        let key = DashKey { range: self.range, metric: self.metric, minute: now_ms() / 60_000, language: asterism_core::i18n::current() };
         if let Some((k, d)) = &self.cache
             && *k == key
         {

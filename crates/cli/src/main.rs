@@ -2,6 +2,7 @@
 //! `mdb serve [--lang <code>]`: the agent the app starts over SSH on another machine (see `serve`).
 use asterism_core::Monitor;
 use asterism_core::attribute::{OwnerKind, Report};
+use asterism_core::graph::UsageView;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -120,7 +121,9 @@ fn serve(args: &[String]) -> ! {
     }
     #[allow(deprecated)] // fixed on every OS since Rust 1.85
     let home = std::env::home_dir().unwrap_or_default();
-    let (mut sender, mut last_usage, mut sent) = (Sender::default(), std::ptr::null(), Instant::now() - Duration::from_secs(9));
+    let (mut sender, mut sent) = (Sender::default(), Instant::now() - Duration::from_secs(9));
+    // Held, not only its address: a new usage could be given the address of one that is gone.
+    let mut last_usage: Option<Arc<UsageView>> = None;
     // Next to the agent itself: a reconnection reads only what the transcripts gained.
     let cache = home.join(".cache/asterism/history.json");
     asterism_core::graph::follow(&home, cache.parent().is_some_and(Path::is_dir).then_some(cache.as_path()), |graph, usage| {
@@ -129,9 +132,9 @@ fn serve(args: &[String]) -> ! {
             return true;
         }
         let mut frames: Vec<Frame> = sender.map(&graph).into_iter().collect();
-        if Arc::as_ptr(&usage) != last_usage {
-            last_usage = Arc::as_ptr(&usage);
+        if last_usage.as_ref().is_none_or(|last| !Arc::ptr_eq(last, &usage)) {
             frames.extend(sender.usage(&usage));
+            last_usage = Some(usage);
         }
         if frames.is_empty() {
             return true;
