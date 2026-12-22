@@ -46,6 +46,13 @@ impl Default for Filters {
     }
 }
 
+impl Filters {
+    /// Where the range starts, in ms; none for everything.
+    pub fn start(&self, now_ms: u64) -> Option<u64> {
+        self.range_h.map(|h| now_ms.saturating_sub((h * 3_600_000.0) as u64))
+    }
+}
+
 /// Where a session runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Origin {
@@ -130,7 +137,7 @@ pub struct Visible {
 }
 
 pub fn visible(g: &Graph, f: &Filters, now_ms: u64) -> Visible {
-    let start = f.range_h.map_or(0, |h| now_ms.saturating_sub((h * 3_600_000.0) as u64));
+    let start = f.start(now_ms).unwrap_or(0);
     let by_id: HashMap<&str, usize> = g.nodes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
     let mut vis: HashSet<usize> = HashSet::new();
     for (i, n) in g.nodes.iter().enumerate() {
@@ -180,6 +187,13 @@ pub fn visible(g: &Graph, f: &Filters, now_ms: u64) -> Visible {
             .unwrap_or(now_ms.saturating_sub(86_400_000))
     };
     Visible { nodes, edges, messages, start }
+}
+
+/// The last moment (in ms) at which `g` shows what it shows now: after it, something is too old for the range.
+pub fn holds_until(g: &Graph, f: &Filters, now_ms: u64) -> Option<u64> {
+    let start = f.start(now_ms)?;
+    let times = g.nodes.iter().filter(|n| !n.live).map(|n| n.last_at).chain(g.messages.iter().map(|m| m.ts));
+    times.filter(|&t| t >= start).min().map(|t| t + (now_ms - start))
 }
 
 /// One color per project, the busiest first, in a fixed order.
@@ -236,4 +250,30 @@ pub fn node_tip(n: &Node, now: u64) -> Div {
 /// A session's last move as shown: its tool's name, or "reply" (a text answer) in this language.
 pub fn tool_name(tool: &str) -> Cow<'_, str> {
     if tool == "reply" { t!("state.reply").into_owned().into() } else { tool.into() }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: it would bring in GPUI's own `test` attribute.
+    use super::{Filters, holds_until, visible};
+    use asterism_core::graph::Graph;
+    use serde_json::json;
+
+    #[test]
+    fn a_session_leaves_the_range_when_said() {
+        const HOUR: u64 = 3_600_000;
+        let node = |id: &str, last_at: u64, live: bool| {
+            json!({ "id": id, "kind": "cli", "title": "", "project": "", "created_at": 1, "last_at": last_at, "archived": false,
+                "live": live, "status": "", "status_at": 0, "turns": 0, "scheduled": false, "prs": [] })
+        };
+        // An open session never leaves, whatever its last move; one already out has nothing to leave.
+        let nodes =
+            [node("open", HOUR, true), node("out", 2 * HOUR, false), node("next", 90 * HOUR, false), node("later", 95 * HOUR, false)];
+        let g: Graph = serde_json::from_value(json!({ "at": 0, "nodes": nodes, "edges": [], "messages": [] })).unwrap();
+        let day = Filters::default();
+        let shown = |now: u64| visible(&g, &day, now).nodes;
+        let until = holds_until(&g, &day, 100 * HOUR).unwrap();
+        assert_eq!((shown(100 * HOUR), shown(until), shown(until + 1)), (vec![0, 2, 3], vec![0, 2, 3], vec![0, 3]));
+        assert_eq!(holds_until(&g, &Filters { range_h: None, ..Filters::default() }, 100 * HOUR), None);
+    }
 }

@@ -136,6 +136,8 @@ pub struct Shell {
     filters: Filters,
     graph: Option<Arc<Graph>>,
     usage: Option<Arc<UsageView>>,
+    /// Until when the tab on screen shows the right sessions without being laid out again; none for ever.
+    holds_until: Option<u64>,
     map: Entity<MapView>,
     timeline: Entity<TimelineView>,
     dash: Entity<DashView>,
@@ -285,6 +287,22 @@ impl Shell {
                 }
             }
         });
+        // Data only comes when something changed. What follows the clock goes on without it: the ages, how the other
+        // machines are doing, and what gets too old for the range.
+        let clock = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let alive = this.update(cx, |s, cx| {
+                    if s.holds_until.is_some_and(|t| now_ms() > t) {
+                        s.push(cx);
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
         let saved = cx.global::<Settings>().clone();
         let tab = Tab::from(std::env::var("MDB_TAB").unwrap_or(saved.tab.clone()).as_str());
         let range = std::env::var("MDB_RANGE").unwrap_or(saved.range.clone());
@@ -304,6 +322,7 @@ impl Shell {
             filters,
             graph: None,
             usage: None,
+            holds_until: None,
             map,
             timeline,
             dash,
@@ -352,7 +371,7 @@ impl Shell {
             replay: None,
             update: update::State::Idle,
             clock_bar: Rc::default(),
-            _tasks: vec![updates_task, new_version, Self::greet_new_version(saved.seen_version.as_deref(), window, cx)],
+            _tasks: vec![updates_task, new_version, clock, Self::greet_new_version(saved.seen_version.as_deref(), window, cx)],
             _subs: subs,
             #[cfg(feature = "snapshot")]
             snapshot_taken: false,
@@ -389,12 +408,17 @@ impl Shell {
         })
     }
 
-    /// Hands the latest data and filters to the views.
+    /// Hands the latest data and filters to the tab on screen and its panel: another tab gets them when it opens.
     fn push(&mut self, cx: &mut Context<Self>) {
-        if let Some(g) = self.graph.clone() {
+        self.holds_until = None;
+        if let Some(g) = self.graph.clone().filter(|_| matches!(self.tab, Tab::Map | Tab::Timeline)) {
             let filters = self.filters.clone();
-            self.map.update(cx, |m, cx| m.set_graph(g.clone(), &filters, cx));
-            self.timeline.update(cx, |t, cx| t.set_graph(g.clone(), &filters, cx));
+            self.holds_until = state::holds_until(&g, &filters, now_ms());
+            if self.tab == Tab::Map {
+                self.map.update(cx, |m, cx| m.set_graph(g.clone(), &filters, cx));
+            } else {
+                self.timeline.update(cx, |t, cx| t.set_graph(g.clone(), &filters, cx));
+            }
             self.panel.update(cx, |p, cx| p.set_graph(g, &filters, cx));
         }
         if let Some(u) = self.usage.clone() {
@@ -436,6 +460,8 @@ impl Shell {
 
     fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
+        // Before it is marked active: what came while it was hidden is not news.
+        self.push(cx);
         self.map.update(cx, |m, _| m.active = tab == Tab::Map);
         self.timeline.update(cx, |t, _| t.active = tab == Tab::Timeline);
         self.dash.update(cx, |d, _| d.active = tab == Tab::Usage);

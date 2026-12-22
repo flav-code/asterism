@@ -116,6 +116,7 @@ pub fn sync(machines: &[Machine], lang: &str) {
                 child.kill().ok();
             }
             locked(&REMOTES).remove(name);
+            graph::send_again();
         }
         keep
     });
@@ -155,10 +156,11 @@ fn set(name: &str, f: impl FnOnce(&mut Remote)) {
 /// This computer's map and usage with the other machines'. The usage stays the same `Arc` while nothing in it
 /// changed, so the usage tab computes it again only when it must.
 pub fn merged(g: Arc<Graph>, u: Arc<UsageView>) -> (Arc<Graph>, Arc<UsageView>) {
-    /// The last merged usage, and the usages it was made of (their addresses).
+    /// The last merged usage, and the usages it was made of. Held, not only their addresses: a new usage could be
+    /// given the address of one that is gone.
     #[derive(Default)]
     struct Merged {
-        made_of: Vec<usize>,
+        made_of: Vec<Arc<UsageView>>,
         usage: Option<Arc<UsageView>>,
     }
     static USAGE: LazyLock<Mutex<Merged>> = LazyLock::new(Default::default);
@@ -171,11 +173,12 @@ pub fn merged(g: Arc<Graph>, u: Arc<UsageView>) -> (Arc<Graph>, Arc<UsageView>) 
     if usages.is_empty() {
         return (g, u);
     }
-    let key: Vec<usize> = std::iter::once(Arc::as_ptr(&u) as usize).chain(usages.iter().map(|u| Arc::as_ptr(u) as usize)).collect();
+    let made_of: Vec<Arc<UsageView>> = std::iter::once(&u).chain(usages).cloned().collect();
     let mut cache = locked(&USAGE);
-    if cache.made_of != key || cache.usage.is_none() {
-        let others: Vec<&UsageView> = usages.iter().map(|u| &***u).collect();
-        *cache = Merged { made_of: key, usage: Some(Arc::new(graph::merge_usage(&u, &others))) };
+    let same = cache.made_of.len() == made_of.len() && cache.made_of.iter().zip(&made_of).all(|(a, b)| Arc::ptr_eq(a, b));
+    if !same || cache.usage.is_none() {
+        let others: Vec<&UsageView> = made_of[1..].iter().map(|u| &**u).collect();
+        *cache = Merged { usage: Some(Arc::new(graph::merge_usage(&u, &others))), made_of };
     }
     (g, cache.usage.clone().expect("set above"))
 }
@@ -189,7 +192,11 @@ fn follow(m: &Machine, lang: &str, stop: &AtomicBool, ssh: &Mutex<Option<Child>>
         let started = Instant::now();
         let ended = session(m, lang, stop, ssh);
         // Its sessions leave the map until it is back: nobody knows what they do now. What they cost stays.
-        set(&m.name, |r| r.graph = None);
+        set(&m.name, |r| {
+            if r.graph.take().is_some() {
+                graph::send_again();
+            }
+        });
         let failed = match ended {
             Ok(None) => None,
             Ok(Some(Platform { system, processor })) => {
@@ -297,6 +304,9 @@ fn session(m: &Machine, lang: &str, stop: &AtomicBool, slot: &Mutex<Option<Child
             r.graph = g.or(r.graph.take());
             r.usage = u.or(r.usage.take());
         });
+        if map || usage {
+            graph::send_again();
+        }
     }
     if let Some(mut c) = locked(slot).take() {
         c.kill().ok();
@@ -479,6 +489,30 @@ mod tests {
         assert!(typed("box", "me@box", "", "/no/such/key", &[]).is_err(), "no file there");
         assert!(typed("box", "", "22", "", &[]).is_err(), "still needs a target");
         assert!(key_file("~/.ssh/id_ed25519").ends_with(".ssh/id_ed25519") && !key_file("~/.ssh/id_ed25519").starts_with("~"));
+    }
+
+    #[test]
+    fn usage_is_merged_again_only_when_it_is_new() {
+        let view = |total| Arc::new(UsageView { total, ..UsageView::default() });
+        let merge = |u: &Arc<UsageView>| merged(Arc::default(), u.clone()).1;
+        // The only test here with a machine on the map: what `merged` keeps is its own.
+        let machine_sends = |u| locked(&REMOTES).insert("box".into(), Remote { status: Status::Connected, graph: None, usage: Some(u) });
+        let (here, there) = (view(1), view(10));
+        let (here_held, there_held) = (Arc::downgrade(&here), Arc::downgrade(&there));
+
+        machine_sends(there);
+        let first = merge(&here);
+        assert_eq!(first.total, 11);
+        assert!(Arc::ptr_eq(&first, &merge(&here)), "nothing changed: the same usage");
+
+        // While what it was made of is held, no new usage can be given its address.
+        machine_sends(view(20));
+        assert_eq!(there_held.strong_count(), 1, "held by the merged usage alone");
+        assert_eq!(merge(&here).total, 21, "a new usage of the machine");
+        drop(here);
+        assert_eq!(here_held.strong_count(), 1, "held by the merged usage alone");
+        assert_eq!(merge(&view(2)).total, 22, "a new usage of this computer");
+        locked(&REMOTES).remove("box");
     }
 
     #[test]

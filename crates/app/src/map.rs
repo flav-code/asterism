@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -253,7 +253,8 @@ impl MapView {
     }
 
     pub fn set_graph(&mut self, graph: Arc<Graph>, filters: &Filters, cx: &mut Context<Self>) {
-        let first = self.graph.is_none();
+        // Data that comes while the tab is hidden waits for it to open: its messages have landed by then.
+        let first = self.graph.is_none() || !self.active;
         if std::mem::take(&mut self.forget) {
             (self.saved, self.saved_by_range) = (HashMap::new(), HashMap::new());
             (self.shown, self.sim.bodies, self.newcomers) = (Bubbles::default(), Vec::new(), HashSet::new());
@@ -311,7 +312,8 @@ impl MapView {
         let nodes = &shown.nodes;
 
         let mut deg = vec![0u32; nodes.len()];
-        let mut pairs: HashMap<(usize, usize), Pair> = HashMap::new();
+        // In order: the signature below must be the same for the same map.
+        let mut pairs: BTreeMap<(usize, usize), Pair> = BTreeMap::new();
         for &BodyMsg { from: a, to: b, msg } in &shown.messages {
             let m = &g.messages[msg];
             deg[a] += 1;
