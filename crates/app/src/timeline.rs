@@ -91,6 +91,7 @@ enum Hover {
 pub struct TimelineView {
     graph: Option<Arc<Graph>>,
     colors: HashMap<String, Rgba>,
+    filters: Filters,
     v: Option<Visible>,
     layout: Rc<Layout>,
     /// Time zoom and shift, as d3: x = tx + k × x at zoom 1.
@@ -136,6 +137,7 @@ impl TimelineView {
         TimelineView {
             graph: None,
             colors: HashMap::new(),
+            filters: Filters::default(),
             v: None,
             layout: Rc::default(),
             k: 1.0,
@@ -207,9 +209,10 @@ impl TimelineView {
                 row_of.insert(i, r);
             }
         }
-        // Messages seen for the first time while the tab is up blink; the first data only fills `known`.
+        // Messages seen for the first time while the tab is up blink; the first data, and what came while it was
+        // hidden, only fill `known`.
         let now = now_ms();
-        let first = self.known.is_empty();
+        let first = self.known.is_empty() || !self.active;
         for m in &g.messages {
             if self.known.insert(m.id.clone()) && !first && now.saturating_sub(m.ts) < 90_000 {
                 self.fresh.insert(m.id.clone(), Instant::now());
@@ -233,7 +236,7 @@ impl TimelineView {
             .collect();
         self.colors = state::project_colors(&g);
         self.layout = Rc::new(Layout { rows, row_of, agents, links, msgs });
-        (self.graph, self.v) = (Some(g), Some(v));
+        (self.graph, self.v, self.filters) = (Some(g), Some(v), filters.clone());
         // The hover holds indices into the last graph: find what is under the mouse in this one.
         if self.hover.is_some() || self.hover_row.is_some() {
             (self.hover_row, self.hover) = self.hit(self.mouse);
@@ -241,8 +244,14 @@ impl TimelineView {
         cx.notify();
     }
 
+    /// Where the range starts, in ms: it moves with the clock, except for "All".
+    fn start(&self, now: u64) -> u64 {
+        let oldest = || self.v.as_ref().map_or(now.saturating_sub(86_400_000), |v| v.start);
+        self.filters.start(now).unwrap_or_else(oldest)
+    }
+
     fn scale(&self, w: f32, now: u64) -> Scale {
-        let start = self.v.as_ref().map_or(now.saturating_sub(86_400_000), |v| v.start) as f64;
+        let start = self.start(now) as f64;
         let end = now as f64 + (now as f64 - start) * 0.03;
         Scale { start, end: end.max(start + 1.0), r0: LEFT + 8.0, r1: (w - 16.0).max(LEFT + 9.0), k: self.k, tx: self.tx }
     }
@@ -474,7 +483,7 @@ impl Render for TimelineView {
         if !self.fresh.is_empty() {
             crate::glide::again(window, cx);
         }
-        let (Some(g), Some(v)) = (self.graph.clone(), self.v.as_ref()) else {
+        let Some(g) = self.graph.clone() else {
             return div()
                 .id("timeline")
                 .size_full()
@@ -489,7 +498,7 @@ impl Render for TimelineView {
         let drawn = f32::from(self.chart.get().size.width);
         let width = if drawn > 0.0 { drawn } else { f32::from(window.viewport_size().width) };
         let s = self.scale(width, now);
-        let span = now.saturating_sub(v.start);
+        let span = now.saturating_sub(self.start(now));
         let rows_label = i18n::count("timeline.rows", self.layout.rows.len() as u64);
 
         // The axis.
