@@ -52,6 +52,10 @@ struct Comet {
     color: Rgba,
 }
 
+/// Where the places of the bubbles are kept. A new name lays every map out again, once: the places in
+/// `positions-by-range.json` gathered the sessions of a pitwall worktree by issue, not by repository.
+pub const LAYOUT_FILE: &str = "positions-by-range-2.json";
+
 const COMET: Duration = Duration::from_millis(1300);
 const RIPPLE: Duration = Duration::from_millis(1000);
 
@@ -164,7 +168,7 @@ impl MapView {
     }
 
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let saved_by_range = std::fs::read(settings::data_dir().join("positions-by-range.json"))
+        let saved_by_range = std::fs::read(settings::data_dir().join(LAYOUT_FILE))
             .ok()
             .and_then(|b| serde_json::from_slice::<HashMap<String, HashMap<String, (f32, f32)>>>(&b).ok())
             .unwrap_or_default();
@@ -465,7 +469,7 @@ impl MapView {
         if std::fs::create_dir_all(&dir).is_ok()
             && let Ok(json) = serde_json::to_vec(&self.saved_by_range)
         {
-            std::fs::write(dir.join("positions-by-range.json"), json).ok();
+            std::fs::write(dir.join(LAYOUT_FILE), json).ok();
         }
     }
 

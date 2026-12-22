@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -59,11 +60,100 @@ fn str_of(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-/// The project a folder belongs to: its name, or the repository's for a worktree under `.claude/worktrees`.
+/// The project a folder belongs to: the repository's name for a git worktree, even once it is deleted if git was
+/// asked before, else what its path says.
 #[must_use]
 pub fn project_of(cwd: &str) -> String {
-    let base = cwd.split("/.claude/worktrees/").next().unwrap_or(cwd).trim_end_matches(['/', '\\']);
-    base.rsplit(['/', '\\']).next().unwrap_or(base).to_string()
+    projects().name(cwd)
+}
+
+/// What git said of each worktree so far, to be saved: a deleted one can't be asked again.
+pub(crate) fn worktrees() -> HashMap<String, String> {
+    projects().by_git.clone()
+}
+
+/// How many there are: it grows when there is something new to save.
+pub(crate) fn worktrees_known() -> usize {
+    projects().by_git.len()
+}
+
+/// Takes back what `worktrees` gave at an earlier launch.
+pub(crate) fn remember_worktrees(saved: HashMap<String, String>) {
+    projects().remember(saved);
+}
+
+fn projects() -> MutexGuard<'static, Projects> {
+    static PROJECTS: LazyLock<Mutex<Projects>> = LazyLock::new(Mutex::default);
+    PROJECTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The project of each folder met so far: the map asks for all of them every 2 s, and the disk is read once for each.
+#[derive(Default)]
+struct Projects {
+    named: HashMap<String, String>,
+    /// Those that git named, now or at an earlier launch.
+    by_git: HashMap<String, String>,
+}
+
+impl Projects {
+    // shortcut: a folder made again as a worktree after its path named it keeps that name until the next launch; ask
+    // git again when a session starts there if that shows.
+    fn name(&mut self, cwd: &str) -> String {
+        if let Some(project) = self.named.get(cwd) {
+            return project.clone();
+        }
+        if let Some(repository) = repository_of(Path::new(cwd)) {
+            self.by_git.insert(cwd.to_string(), repository);
+        }
+        let project = self.by_git.get(cwd).cloned().unwrap_or_else(|| project_in_path(cwd));
+        self.named.insert(cwd.to_string(), project.clone());
+        project
+    }
+
+    /// What git says now wins over what it said then.
+    fn remember(&mut self, saved: HashMap<String, String>) {
+        for (folder, repository) in saved {
+            if !self.by_git.contains_key(&folder) {
+                self.named.remove(&folder);
+                self.by_git.insert(folder, repository);
+            }
+        }
+    }
+}
+
+/// The name of the clone whose worktree holds this folder. A worktree's `.git` is a file that leads to
+/// `<clone>/.git/worktrees/<name>`; a submodule's leads elsewhere, and the worktree may be further up.
+fn repository_of(folder: &Path) -> Option<String> {
+    for dir in folder.ancestors().filter(|d| d.is_absolute()) {
+        let dot_git = dir.join(".git");
+        let Ok(found) = fs::metadata(&dot_git) else { continue };
+        if found.is_dir() {
+            return None; // a clone, not a worktree
+        }
+        let Ok(text) = fs::read_to_string(&dot_git) else { continue };
+        let Some(git_dir) = text.lines().find_map(|l| l.strip_prefix("gitdir:")) else { continue };
+        let git_dir = dir.join(git_dir.trim()); // it may be relative to the worktree
+        let Some(worktrees) = git_dir.parent().filter(|p| p.ends_with(".git/worktrees")) else { continue };
+        let clone = worktrees.parent()?.parent()?;
+        let clone = fs::canonicalize(clone).unwrap_or_else(|_| clone.to_path_buf());
+        return Some(clone.file_name()?.to_string_lossy().into_owned());
+    }
+    None
+}
+
+/// The project as the path alone tells it: the folder's name, or the repository's under `.claude/worktrees`, or the
+/// product's in pitwall's data folder (`pitwall`, or one per product), which holds `worktrees/<product>/<worktree>`
+/// and `runs/<run>/…`.
+fn project_in_path(cwd: &str) -> String {
+    let parts: Vec<&str> = cwd.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    let project = (0..parts.len()).find_map(|i| match parts[i..] {
+        [project, ".claude", "worktrees", ..]
+        | ["pitwall", "worktrees", project, _, ..]
+        | ["pitwall", "products" | "projects", project, "worktrees" | "runs", _, ..]
+        | [project @ "pitwall", "runs", _, ..] => Some(project),
+        _ => None,
+    });
+    project.or(parts.last().copied()).unwrap_or_default().to_string()
 }
 
 const RECENT_MS: u64 = 2 * 86_400_000;
@@ -289,6 +379,80 @@ mod tests {
     #[test]
     fn projects() {
         assert_eq!(project_of("/home/me/src/app/.claude/worktrees/fix-x"), "app");
+        assert_eq!(project_of("/home/me/src/app/.claude/worktrees/fix-x/crates/core"), "app");
         assert_eq!(project_of("/home/me/src/app/"), "app");
+        assert_eq!(project_of(r"C:\Users\me\src\app"), "app");
+        assert_eq!((project_of("?"), project_of("/"), project_of("")), ("?".into(), String::new(), String::new()));
+    }
+
+    #[test]
+    fn a_folder_of_pitwall_belongs_to_its_product() {
+        let data = "/Users/me/Library/Application Support/pitwall";
+        for folder in ["worktrees/shop/issue-12", "products/shop/worktrees/shop/issue-12", "projects/shop/worktrees/shop/issue-12"] {
+            for inside in ["", "/", "/crates/core", "/.claude/worktrees/fix-x"] {
+                assert_eq!(project_of(&format!("{data}/{folder}{inside}")), "shop", "{folder}{inside}");
+            }
+        }
+        for run in ["runs/0c7cadea/code", "runs/0c7cadea/code/src", "runs/0c7cadea/shots"] {
+            assert_eq!(project_of(&format!("{data}/products/shop/{run}")), "shop");
+            assert_eq!(project_of(&format!("{data}/projects/shop/{run}")), "shop");
+            assert_eq!(project_of(&format!("{data}/{run}")), "pitwall");
+        }
+        assert_eq!(project_of(r"C:\Users\me\AppData\Roaming\pitwall\worktrees\shop\issue-12"), "shop");
+        assert_eq!(project_of(r"C:\Users\me\AppData\Roaming\pitwall\products\shop\worktrees\shop\issue-12\src"), "shop");
+        // pitwall's own repository, and a folder of worktrees that is not pitwall's, are named as any other folder
+        assert_eq!(project_of("/home/me/src/pitwall"), "pitwall");
+        assert_eq!(project_of("/home/me/worktrees/shop/issue-12"), "issue-12");
+    }
+
+    #[test]
+    fn a_worktree_belongs_to_its_clone_even_once_deleted() {
+        let root = std::env::temp_dir().join(format!("asterism-worktree-test-{}", std::process::id()));
+        let folder = |path: &str, git: Option<String>| {
+            let dir = root.join(path);
+            fs::create_dir_all(&dir).unwrap();
+            if let Some(leads_to) = git {
+                fs::write(dir.join(".git"), format!("gitdir: {leads_to}\n")).unwrap();
+            }
+            dir.to_str().unwrap().to_string()
+        };
+        let of = |clone: &str, name: &str| Some(root.join(clone).join(".git/worktrees").join(name).to_str().unwrap().to_string());
+        for clone in ["src/shop-web", "src/api"] {
+            fs::create_dir_all(root.join(clone).join(".git")).unwrap();
+        }
+        let first = folder("pitwall/worktrees/shop/issue-42", of("src/shop-web", "issue-42"));
+        // the second repository of the same product
+        let second = folder("pitwall/worktrees/shop/api-issue-7", of("src/api", "api-issue-7"));
+        let inside = folder("pitwall/worktrees/shop/api-issue-7/src/routes", None);
+        let submodule = folder("pitwall/worktrees/shop/api-issue-7/vendor/lib", Some("../../../../../../src/api/.git/modules/lib".into()));
+        let review = folder("pitwall/products/shop/runs/0c7cadea/code", of("src/api", "code"));
+        let shots = folder("pitwall/products/shop/runs/0c7cadea/shots", None);
+        let beside = folder("src/api-worktrees/fix-x", Some("../../api/.git/worktrees/fix-x".into()));
+        let relative = folder("src/api/.claude/worktrees/fix-y", Some("../../../.git/worktrees/fix-y".into()));
+        let plain = folder("src/api/vendor/lib", Some("../../.git/modules/lib".into()));
+        let expected = [
+            (&first, "shop-web"),
+            (&second, "api"),
+            (&inside, "api"),
+            (&submodule, "api"),
+            (&review, "api"),
+            (&shots, "shop"),
+            (&beside, "api"),
+            (&relative, "api"),
+            (&plain, "lib"),
+        ];
+        let mut seen = Projects::default();
+        for (folder, project) in expected {
+            assert_eq!(seen.name(folder), project, "{folder}");
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+        // the next launch, which may ask before it has read what the last one saved
+        let mut later = Projects::default();
+        assert_eq!((later.name(&second), later.name(&review), later.name(&beside)), ("shop".into(), "shop".into(), "fix-x".into()));
+        later.remember(seen.by_git.clone());
+        for (folder, project) in expected {
+            assert_eq!((seen.name(folder), later.name(folder)), (project.into(), project.into()), "{folder}");
+        }
     }
 }
