@@ -15,6 +15,7 @@ mod machines;
 mod map;
 mod menus;
 mod panel;
+mod prices;
 mod seg;
 mod settings;
 mod shell;
@@ -73,7 +74,12 @@ fn main() {
             } else {
                 Some(settings::history_file())
             };
-            asterism_core::graph::follow(&home, cache.as_deref(), |graph, usage| gtx.send(Some(machines::merged(graph, usage))).is_ok());
+            asterism_core::graph::follow(
+                &home,
+                cache.as_deref(),
+                || Some(prices::current()),
+                |graph, usage| gtx.send(Some(machines::merged(graph, usage))).is_ok(),
+            );
         })
         .expect("the sessions thread");
 
@@ -82,6 +88,7 @@ fn main() {
         #[cfg(not(feature = "snapshot"))]
         settings::move_old_data();
         cx.set_global(settings::Settings::load());
+        prices::start();
         menus::init(cx);
         settings::apply_language(cx);
         // Snapshot builds: MDB_MENUS=1 prints the menus set, to check them without a screen.
