@@ -1,7 +1,7 @@
 //! Token usage read from transcripts: per day and model, per hour, per minute (the last two hours), tools,
 //! the biggest reply. A reply spans several transcript lines and forks copy history, so everything is counted
-//! once per message id (and tool calls once per tool_use id).
-use chrono::{Local, TimeZone, Timelike};
+//! once per message id (and tool calls once per tool_use id), from the reply's most complete line.
+use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -104,10 +104,34 @@ impl Totals {
         (self.i, self.o, self.cr, self.cw, self.n, self.usd, self.np) =
             (self.i + r.i, self.o + r.o, self.cr + r.cr, self.cw + r.cw, self.n + r.n, self.usd + r.usd, self.np + r.np);
     }
+    /// Takes `r`, added before, back out. True when nothing is left.
+    fn take(&mut self, r: &Totals) -> bool {
+        // Never below zero: a minute about to be trimmed may not have counted `r`.
+        let less = u64::saturating_sub;
+        (self.i, self.o, self.cr, self.cw) = (less(self.i, r.i), less(self.o, r.o), less(self.cr, r.cr), less(self.cw, r.cw));
+        (self.n, self.usd, self.np) = (less(self.n, r.n), (self.usd - r.usd).max(0.0), less(self.np, r.np));
+        self.n == 0 && self.all() == 0
+    }
     /// Every token the model processed.
     #[must_use]
     pub fn all(&self) -> u64 {
         self.i + self.o + self.cr + self.cw
+    }
+}
+
+/// A counted reply: what to take back out when a more complete line of it comes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Reply {
+    id: String,
+    /// Its line's time, in ms since the epoch.
+    ts: u64,
+    /// Totals per model, as the transcript names it: the reply's own, then its calls to an advisor model.
+    parts: Vec<(String, Totals)>,
+}
+
+impl Reply {
+    fn tokens(&self) -> u64 {
+        self.parts.iter().map(|(_, t)| t.all()).sum()
     }
 }
 
@@ -120,6 +144,10 @@ pub struct FileTotals {
     pub hours: BTreeMap<String, Totals>,
     pub cwd: Option<String>,
     pub slug: Option<String>,
+    /// The last reply counted, kept on disk too: a launch can fall between two of its lines.
+    /// shortcut: only a file's last reply can grow, not one first read from a fork's partial copy (0.02 % of the output
+    /// tokens are missed), keep the amounts of every reply if that rises.
+    last: Option<Reply>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -181,6 +209,27 @@ pub struct Usage {
     pub version: u64,
 }
 
+/// A usage of `model` as totals, at its API price when it is known. An advisor call is no reply: `n_replies` is 0.
+fn totals(model: &str, u: &Value, n_replies: u64) -> Totals {
+    let usd = cost(model, u);
+    Totals {
+        i: n(u, "input_tokens") as u64,
+        o: n(u, "output_tokens") as u64,
+        cr: n(u, "cache_read_input_tokens") as u64,
+        cw: n(u, "cache_creation_input_tokens") as u64,
+        n: n_replies,
+        usd: usd.unwrap_or(0.0),
+        np: u64::from(usd.is_none()),
+    }
+}
+
+/// The local day and hour of a moment, as in `DayKey`.
+fn day_and_hour(ms: u64) -> (String, String) {
+    let at = Local.timestamp_millis_opt(ms as i64).single();
+    let text = |f: &str| at.map_or_else(String::new, |d| d.format(f).to_string());
+    (text("%Y-%m-%d"), text("%Y-%m-%dT%H"))
+}
+
 /// The local day of a moment, "YYYY-MM-DD".
 pub fn day_key(ms: u64) -> String {
     Local.timestamp_millis_opt(ms as i64).single().map_or_else(String::new, |d| d.format("%Y-%m-%d").to_string())
@@ -203,45 +252,88 @@ impl Usage {
         else {
             return;
         };
-        if model == "<synthetic>" || !self.seen.insert(id.to_string()) {
+        let own = totals(model, u, 1);
+        // A continued transcript can start with a copy of a real reply whose counters are all zero.
+        if model == "<synthetic>" || own.all() == 0 {
             return;
         }
+        let mut parts = vec![(model.to_string(), own)];
+        // Calls to an advisor model are not in the reply's own counters; the "message" iterations are.
+        for it in u.get("iterations").and_then(Value::as_array).into_iter().flatten() {
+            if it.get("type").and_then(Value::as_str) == Some("advisor_message")
+                && let Some(advisor) = it.get("model").and_then(Value::as_str)
+            {
+                parts.push((advisor.to_string(), totals(advisor, it, 0)));
+            }
+        }
+        parts.retain(|(_, t)| t.all() > 0);
         let ts = j.get("timestamp").and_then(Value::as_str).and_then(crate::sessions::iso_ms).unwrap_or(0);
-        let usd = cost(model, u);
-        if usd.is_none() {
-            *self.unpriced.entry(model.to_string()).or_default() += 1;
+        let reply = Reply { id: id.to_string(), ts, parts };
+        if let Some(old) = file.last.take_if(|old| old.id == reply.id && old.tokens() < reply.tokens()) {
+            self.uncount(file, &old, agent);
+        } else if !self.seen.insert(reply.id.clone()) {
+            return;
         }
-        let r = Totals {
-            i: n(u, "input_tokens") as u64,
-            o: n(u, "output_tokens") as u64,
-            cr: n(u, "cache_read_input_tokens") as u64,
-            cw: n(u, "cache_creation_input_tokens") as u64,
-            n: 1,
-            usd: usd.unwrap_or(0.0),
-            np: u64::from(usd.is_none()),
-        };
-        let local = Local.timestamp_millis_opt(ts as i64).single();
-        let day = local.map_or_else(String::new, |d| d.format("%Y-%m-%d").to_string());
-        let hour = local.map_or_else(String::new, |d| format!("{day}T{:02}", d.hour()));
-        self.day.entry(DayKey { day: day.clone(), model: model_id(model).to_string(), agent }).or_default().add(&r);
-        self.hour.entry(DayKey { day: hour.clone(), model: model_id(model).to_string(), agent }).or_default().add(&r);
-        if now_ms.saturating_sub(ts) < 2 * 3_600_000 {
-            self.minute.entry(ts / 60_000).or_default().add(&r);
-        }
-        file.total.add(&r);
-        file.days.entry(day).or_default().add(&r);
-        file.hours.entry(hour).or_default().add(&r);
+        self.count(file, &reply, agent, now_ms);
+        file.last = Some(reply);
         if file.cwd.is_none() {
             file.cwd = j.get("cwd").and_then(Value::as_str).map(str::to_string);
             file.slug = j.get("slug").and_then(Value::as_str).map(str::to_string);
         }
-        if self.biggest.as_ref().is_none_or(|b| r.o > b.o) {
-            self.biggest = Some(Biggest { o: r.o, ts, model: model.to_string() });
+        if self.biggest.as_ref().is_none_or(|b| own.o > b.o) {
+            self.biggest = Some(Biggest { o: own.o, ts, model: model.to_string() });
         }
         if self.first == 0 || ts < self.first {
             self.first = ts;
         }
         self.version += 1;
+    }
+
+    /// Adds a reply to every total it belongs to.
+    fn count(&mut self, file: &mut FileTotals, reply: &Reply, agent: bool, now_ms: u64) {
+        let (day, hour) = day_and_hour(reply.ts);
+        for (model, t) in &reply.parts {
+            let key = |at: &str| DayKey { day: at.to_string(), model: model_id(model).to_string(), agent };
+            self.day.entry(key(&day)).or_default().add(t);
+            self.hour.entry(key(&hour)).or_default().add(t);
+            if now_ms.saturating_sub(reply.ts) < 2 * 3_600_000 {
+                self.minute.entry(reply.ts / 60_000).or_default().add(t);
+            }
+            if t.np > 0 {
+                *self.unpriced.entry(model.clone()).or_default() += t.np;
+            }
+            file.total.add(t);
+            file.days.entry(day.clone()).or_default().add(t);
+            file.hours.entry(hour.clone()).or_default().add(t);
+        }
+    }
+
+    /// Takes a reply back out of every total `count` added it to. An entry left with nothing in it is removed.
+    fn uncount(&mut self, file: &mut FileTotals, reply: &Reply, agent: bool) {
+        let ((day, hour), minute) = (day_and_hour(reply.ts), reply.ts / 60_000);
+        for (model, t) in &reply.parts {
+            let key = |at: &str| DayKey { day: at.to_string(), model: model_id(model).to_string(), agent };
+            for (map, key) in [(&mut self.day, key(&day)), (&mut self.hour, key(&hour))] {
+                if map.get_mut(&key).is_some_and(|x| x.take(t)) {
+                    map.remove(&key);
+                }
+            }
+            if self.minute.get_mut(&minute).is_some_and(|x| x.take(t)) {
+                self.minute.remove(&minute);
+            }
+            if let Some(x) = self.unpriced.get_mut(model) {
+                *x = x.saturating_sub(t.np);
+                if *x == 0 {
+                    self.unpriced.remove(model);
+                }
+            }
+            file.total.take(t);
+            for (map, at) in [(&mut file.days, &day), (&mut file.hours, &hour)] {
+                if map.get_mut(at).is_some_and(|x| x.take(t)) {
+                    map.remove(at);
+                }
+            }
+        }
     }
 
     /// Drops minutes older than two hours.
@@ -306,5 +398,75 @@ mod tests {
             (key.day.len(), key.model.as_str(), t.o, f.hours.values().map(|t| t.o).sum::<u64>()),
             (13, "claude-opus-5", 1_000_000, 1_000_000)
         );
+    }
+
+    /// A line of the reply `id`, of Opus 5.5, at `at` on 2026-10-30.
+    fn line(id: &str, at: &str, usage: Value) -> Value {
+        json!({ "type": "assistant", "timestamp": format!("2026-10-30T{at}Z"),
+            "message": { "id": id, "model": "claude-opus-5-5", "usage": usage, "content": [] } })
+    }
+
+    #[test]
+    fn a_reply_counts_from_its_most_complete_line() {
+        let (mut u, mut f) = (Usage::default(), FileTotals::default());
+        let now = crate::sessions::iso_ms("2026-10-30T13:30:00Z").unwrap();
+        u.add(&mut f, &line("msg_0", "12:10:00", json!({ "output_tokens": 7 })), false, now);
+        u.add(&mut f, &line("msg_1", "12:59:59", json!({ "input_tokens": 10, "output_tokens": 1 })), false, now);
+        // The first of the last reply's two lines was the last one read before the app closed.
+        (u, f) = serde_json::from_value(serde_json::to_value((&u, &f)).unwrap()).unwrap();
+        let whole = line("msg_1", "13:00:02", json!({ "input_tokens": 10, "output_tokens": 1_000_000 }));
+        u.add(&mut f, &whole, false, now);
+        let version = u.version;
+        u.add(&mut f, &whole, false, now);
+        u.add(&mut f, &line("msg_1", "13:00:03", json!({ "output_tokens": 3 })), false, now);
+        assert_eq!(u.version, version, "neither says more");
+
+        let sum = |of: &mut dyn Iterator<Item = &Totals>| of.fold((0, 0, 0), |x, t| (x.0 + t.i, x.1 + t.o, x.2 + t.n));
+        for all in [
+            sum(&mut u.day.values()),
+            sum(&mut u.hour.values()),
+            sum(&mut u.minute.values()),
+            sum(&mut f.days.values()),
+            sum(&mut f.hours.values()),
+            sum(&mut [f.total].iter()),
+        ] {
+            assert_eq!(all, (10, 1_000_007, 2));
+        }
+        // It moved to the hour and minute of its last line, and left nothing where it was.
+        let mut hours: Vec<u64> = u.hour.values().map(|t| t.o).collect();
+        hours.sort();
+        assert_eq!((hours, u.minute.values().map(|t| t.o).collect::<Vec<_>>()), (vec![7, 1_000_000], vec![7, 1_000_000]));
+        assert_eq!(u.biggest.map(|b| b.o), Some(1_000_000));
+        assert!((f.total.usd - 20.00018).abs() < 1e-9, "{}", f.total.usd);
+    }
+
+    #[test]
+    fn a_zeroed_copy_does_not_hide_the_reply() {
+        let (mut u, mut copy, mut real) = (Usage::default(), FileTotals::default(), FileTotals::default());
+        u.add(&mut copy, &line("msg_1", "12:00:00", json!({ "input_tokens": 0, "output_tokens": 0 })), false, 0);
+        assert_eq!((copy.total.n, u.day.len(), u.version), (0, 0, 0));
+        u.add(&mut real, &line("msg_1", "12:00:00", json!({ "output_tokens": 500 })), false, 0);
+        assert_eq!((real.total.n, real.total.o), (1, 500));
+    }
+
+    #[test]
+    fn an_advisor_call_counts_under_its_own_model() {
+        let (mut u, mut f) = (Usage::default(), FileTotals::default());
+        let usage = |out: u64, advisors: &[(&str, u64)]| {
+            let mut iterations = vec![json!({ "type": "message", "output_tokens": out })];
+            iterations.extend(advisors.iter().map(|(m, o)| json!({ "type": "advisor_message", "model": m, "output_tokens": o })));
+            json!({ "output_tokens": out, "iterations": iterations })
+        };
+        let of = |u: &Usage, model: &str| u.day.iter().find(|(k, _)| k.model == model).map(|(_, t)| (t.o, t.n, t.np, t.usd));
+        u.add(&mut f, &line("msg_1", "12:00:00", usage(100, &[("claude-next-9", 5)])), true, 0);
+        assert_eq!((of(&u, "claude-next-9"), u.unpriced["claude-next-9"]), (Some((5, 0, 1, 0.0)), 1));
+
+        // The more complete line replaces the calls with the reply.
+        u.add(&mut f, &line("msg_1", "12:00:01", usage(200, &[("claude-fable-5-1", 1_000_000)])), true, 0);
+        assert_eq!((of(&u, "claude-next-9"), u.unpriced.len()), (None, 0));
+        assert_eq!(of(&u, "claude-fable-5-1"), Some((1_000_000, 0, 0, 50.0)));
+        assert_eq!(of(&u, "claude-opus-5-5").map(|t| (t.0, t.1)), Some((200, 1)));
+        assert_eq!((f.total.o, f.total.n, u.day.len(), u.hour.len()), (1_000_200, 1, 2, 2));
+        assert_eq!(u.biggest.map(|b| b.o), Some(200), "an advisor call is not a reply");
     }
 }
