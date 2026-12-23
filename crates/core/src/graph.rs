@@ -7,7 +7,7 @@ use crate::running::{self, StartedBy};
 use crate::sessions;
 use crate::text;
 use crate::transcripts::{Move, Sent, Transcript, Transcripts, ms};
-use crate::usage::{self, Biggest, DayKey, PRICES, Totals, Usage};
+use crate::usage::{self, Biggest, DayKey, Prices, Totals, Usage};
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -218,6 +218,9 @@ pub struct UsageView {
     pub sessions: Vec<SessionUsage>,
     pub tools: Vec<(String, u64)>,
     pub unpriced: Vec<(String, u64)>,
+    /// The day of the prices the dollars were counted with, "YYYY-MM-DD".
+    #[serde(default)]
+    pub prices_date: String,
 }
 
 /// A model family's name. An alias, not `&'static str` written out: serde would then want to borrow it from the JSON.
@@ -402,7 +405,7 @@ struct Titled {
 }
 
 /// What a `Visualizer` read, as it is kept on disk. The version is the app's: another one reads the history again,
-/// since it may count it differently (new prices, say).
+/// since it may count it differently.
 #[derive(Serialize)]
 struct Save<'a> {
     version: &'a str,
@@ -924,8 +927,7 @@ impl Visualizer {
         let u = &self.usage;
         let row = |(DayKey { day, model, agent }, t): (&DayKey, &Totals)| {
             // What the cache saved: its reads, at the input price minus the cache read price.
-            let saved =
-                PRICES.iter().find(|p| p.model == usage::model_id(model)).map_or(0.0, |p| t.cr as f64 * (p.input - p.cache_read) / 1e6);
+            let saved = u.prices.get(model).map_or(0.0, |p| t.cr as f64 * (p.rates.input - p.rates.cache_read) / 1e6);
             DayRow { d: day.clone(), model: model.clone(), fam: usage::family(model), agent: *agent, t: *t, saved }
         };
         let (days, hours) = (u.day.iter().map(row).collect(), u.hour.iter().map(row).collect());
@@ -988,6 +990,7 @@ impl Visualizer {
             sessions: sessions.into_values().collect(),
             tools,
             unpriced: u.unpriced.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+            prices_date: u.prices.date.clone(),
         }
     }
 }
@@ -1016,6 +1019,10 @@ pub fn send_again() {
 struct Follower {
     store: DesktopStore,
     viz: Visualizer,
+    /// A second reading of the history with other prices, until it takes the place of `viz`.
+    next: Option<Visualizer>,
+    /// It just did, and is not on disk yet.
+    replaced: bool,
     /// The map and the usage last sent, and what that usage was made from: the replies counted and how far the
     /// reading was.
     graph: Arc<Graph>,
@@ -1025,14 +1032,49 @@ struct Follower {
 
 impl Follower {
     fn new(viz: Visualizer) -> Follower {
-        Follower { store: DesktopStore::default(), viz, graph: Arc::default(), usage: Arc::default(), usage_of: None }
+        Follower {
+            store: DesktopStore::default(),
+            viz,
+            next: None,
+            replaced: false,
+            graph: Arc::default(),
+            usage: Arc::default(),
+            usage_of: None,
+        }
     }
 
-    /// Builds the map from the files under `home` and the processes that run. False when it shows nothing new and
-    /// neither does the usage.
-    fn step(&mut self, home: &Path, procs: &[Proc]) -> bool {
+    /// Brings the usage to `prices`: at once when no model counted so far costs another price with them. Else the
+    /// history is read a second time, a step per call, while the usage in place goes on with the prices it has.
+    fn reprice(&mut self, home: &Path, prices: &Prices, now_ms: u64) {
+        if self.viz.usage.same_with(prices) {
+            self.next = None;
+            if self.viz.usage.prices != *prices {
+                (self.viz.usage.prices, self.usage_of) = (prices.clone(), None);
+            }
+            return;
+        }
+        let mut next = self.next.take().filter(|n| n.usage.prices == *prices).unwrap_or_else(|| {
+            let mut n = Visualizer::default();
+            n.usage.prices = prices.clone();
+            n
+        });
+        next.list(home);
+        next.full_scan_step(now_ms, &mut { READ_BUDGET });
+        if next.ready {
+            (self.viz, self.usage_of, self.replaced) = (next, None, true);
+        } else {
+            self.next = Some(next);
+        }
+    }
+
+    /// Builds the map from the files under `home` and the processes that run, and counts the usage with `prices` (none:
+    /// with those it has). False when the map shows nothing new and neither does the usage.
+    fn step(&mut self, home: &Path, procs: &[Proc], prices: Option<&Prices>) -> bool {
         let desktop = self.store.refresh(home);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        if let Some(prices) = prices {
+            self.reprice(home, prices, now);
+        }
         let graph = self.viz.build(home, &desktop, procs, now);
         let mut changed = false;
         if !graph.same(&self.graph) {
@@ -1050,8 +1092,14 @@ impl Follower {
 
 /// Builds the map again and again from the files under `home`: in quick steps while the history is first read, then
 /// every 2 s. `send` gets each map that shows something new, with the latest usage, and returns false to stop. With a
-/// `cache` file, what was read is kept there and the next call starts from it.
-pub fn follow(home: &Path, cache: Option<&Path>, mut send: impl FnMut(Arc<Graph>, Arc<UsageView>) -> bool) {
+/// `cache` file, what was read is kept there and the next call starts from it. `prices` is asked at each step for those
+/// in use; none keeps those the usage was counted with.
+pub fn follow(
+    home: &Path,
+    cache: Option<&Path>,
+    prices: impl Fn() -> Option<Arc<Prices>>,
+    mut send: impl FnMut(Arc<Graph>, Arc<UsageView>) -> bool,
+) {
     let (mut host, mut f) = (HostSampler::default(), Follower::new(cache.map_or_else(Visualizer::default, Visualizer::restore)));
     // What the file on disk holds, as bytes of transcripts read, and when it was last written.
     let (mut kept, mut kept_at) = (f.viz.transcripts.read_bytes(), Instant::now() - SAVE_EVERY);
@@ -1061,23 +1109,24 @@ pub fn follow(home: &Path, cache: Option<&Path>, mut send: impl FnMut(Arc<Graph>
             if let Some(path) = cache {
                 fs::remove_file(path).ok();
             }
-            (f.viz, f.usage_of, kept, kept_at) = (Visualizer::default(), None, 0, Instant::now() - SAVE_EVERY);
+            (f.viz, f.next, f.usage_of, kept, kept_at) = (Visualizer::default(), None, None, 0, Instant::now() - SAVE_EVERY);
         }
         let asked = SEND_AGAIN.swap(false, Ordering::Relaxed);
-        let changed = f.step(home, &host.programs());
+        let changed = f.step(home, &host.programs(), prices().as_deref());
         if (changed || asked) && !send(f.graph.clone(), f.usage.clone()) {
             break;
         }
-        // A worktree git just named is saved at once: it can be deleted before the next launch.
-        let known = sessions::worktrees_known();
+        // A worktree git just named is saved at once: it can be deleted before the next launch. So is a history counted
+        // with other prices: the next launch would read it all again.
+        let (known, replaced) = (sessions::worktrees_known(), std::mem::take(&mut f.replaced));
         if let Some(path) = cache
             && f.viz.ready
-            && (known != worktrees || (kept_at.elapsed() >= SAVE_EVERY && f.viz.transcripts.read_bytes() != kept))
+            && (replaced || known != worktrees || (kept_at.elapsed() >= SAVE_EVERY && f.viz.transcripts.read_bytes() != kept))
         {
             f.viz.save(path);
             (kept, kept_at, worktrees) = (f.viz.transcripts.read_bytes(), Instant::now(), known);
         }
-        std::thread::sleep(if f.usage.ready { Duration::from_secs(2) } else { Duration::from_millis(16) });
+        std::thread::sleep(if f.usage.ready && f.next.is_none() { Duration::from_secs(2) } else { Duration::from_millis(16) });
     }
 }
 
@@ -1443,10 +1492,15 @@ mod tests {
         fs::File::options().write(true).open(&old).unwrap().set_modified(earlier).unwrap();
 
         let (mut sent, mut last) = (0, Arc::new(UsageView::default()));
-        follow(&home, None, |_, usage| {
-            (sent, last) = (sent + 1, usage);
-            !last.ready && sent < 40
-        });
+        follow(
+            &home,
+            None,
+            || None,
+            |_, usage| {
+                (sent, last) = (sent + 1, usage);
+                !last.ready && sent < 40
+            },
+        );
         assert!(last.ready, "after {sent} sends the reading is at {} of {} transcripts", last.scanned, last.total);
         assert_eq!((last.scanned, last.total, last.read_bytes), (2, 2, last.total_bytes));
         fs::remove_dir_all(&home).ok();
@@ -1467,28 +1521,28 @@ mod tests {
         says("Look");
         let mut f = Follower::new(Visualizer::default());
         let agent = |f: &Follower| f.graph.nodes.iter().find(|n| n.kind == NodeKind::Agent).map(|n| n.title.clone());
-        assert!(f.step(&home, &[]), "the reading is over");
-        assert!(f.step(&home, &[]), "the map has what was read");
+        assert!(f.step(&home, &[], None), "the reading is over");
+        assert!(f.step(&home, &[], None), "the map has what was read");
         assert_eq!(agent(&f).as_deref(), Some("Look"));
 
-        assert_eq!([f.step(&home, &[]), f.step(&home, &[])], [false, false], "nothing changed");
+        assert_eq!([f.step(&home, &[], None), f.step(&home, &[], None)], [false, false], "nothing changed");
         // As the file system tells it, this is the same file: it is not opened.
         let date = fs::metadata(&meta).unwrap().modified().unwrap();
         says("Loot");
         fs::File::options().write(true).open(&meta).unwrap().set_modified(date).unwrap();
-        assert!(!f.step(&home, &[]));
+        assert!(!f.step(&home, &[], None));
         says("Look for the callers");
-        assert!(f.step(&home, &[]));
+        assert!(f.step(&home, &[], None));
         assert_eq!(agent(&f).as_deref(), Some("Look for the callers"));
 
         fs::write(dir.join("bbb.jsonl"), format!("{reply}\n")).unwrap();
-        assert!(f.step(&home, &[]));
+        assert!(f.step(&home, &[], None));
         assert!(f.graph.nodes.iter().any(|n| n.id == "cli:bbb") && f.usage.ready);
         // A subagent whose files are gone leaves the map.
         fs::remove_dir_all(dir.join("aaa/subagents")).unwrap();
-        assert!(f.step(&home, &[]));
+        assert!(f.step(&home, &[], None));
         assert_eq!(agent(&f), None);
-        assert!(!f.step(&home, &[]));
+        assert!(!f.step(&home, &[], None));
         fs::remove_dir_all(&home).ok();
     }
 
@@ -1555,6 +1609,94 @@ mod tests {
         fs::remove_dir_all(&home).ok();
     }
 
+    /// Prices that change what was counted are used after a second reading, in steps, and the usage is ready all along;
+    /// those that change nothing are used at once. A history counted with other prices is still a history.
+    #[test]
+    fn a_price_that_arrives_counts_for_the_replies_already_read() {
+        let home = std::env::temp_dir().join(format!("asterism-prices-test-{}", std::process::id()));
+        let (dir, cache) = (home.join(".claude/projects/-srv-api"), home.join("history.json"));
+        fs::create_dir_all(&dir).unwrap();
+        let reply = |id: &str, model: &str| {
+            serde_json::json!({ "type": "assistant", "timestamp": "2026-11-08T10:01:00Z",
+                "message": { "id": id, "model": model, "usage": { "output_tokens": 1_000_000 }, "content": [{ "type": "text", "text": "Done" }] } })
+            .to_string()
+                + "\n"
+        };
+        fs::write(dir.join("new.jsonl"), reply("msg_1", "claude-next-9") + &reply("msg_2", "claude-opus-5-5")).unwrap();
+        // Older, so read last, and too big for one step.
+        let old = dir.join("old.jsonl");
+        fs::write(&old, "{\"type\":\"system\"}\n".repeat(READ_BUDGET as usize / 18)).unwrap();
+        fs::File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        // The list of a day, with the output price it gives the new model (none: the list lacks it).
+        let prices = |date: &str, next: Option<f64>| {
+            let row = |o: f64| serde_json::json!({ "litellm_provider": "anthropic", "input_cost_per_token": 1e-6, "output_cost_per_token": o, "cache_read_input_token_cost": 1e-7 });
+            let mut list = serde_json::json!({ "claude-other-1": row(5e-6) });
+            next.into_iter().for_each(|o| list["claude-next-9"] = row(o));
+            Prices::from_list(&list, date).unwrap().with_built_in()
+        };
+        let says = |f: &Follower| {
+            let (usd, np) = f.usage.days.iter().fold((0.0, 0), |x, d| (x.0 + d.t.usd, x.1 + d.t.np));
+            (f.usage.ready, usd, np, f.usage.prices_date.clone())
+        };
+
+        let mut f = Follower::new(Visualizer::default());
+        while !f.usage.ready {
+            f.step(&home, &[], None);
+        }
+        assert_eq!(says(&f), (true, 20.0, 1, Prices::default().date));
+        let read = f.viz.transcripts.read_bytes();
+
+        // Nothing counted costs another price: only the date changes, and nothing is read again.
+        assert!(f.step(&home, &[], Some(&prices("2026-12-22", None))));
+        assert_eq!((says(&f), f.next.is_none()), ((true, 20.0, 1, "2026-12-22".into()), true));
+        assert!(!f.step(&home, &[], Some(&prices("2026-12-22", None))), "nothing new");
+
+        // The model gets its price: the usage in place stays, and goes on counting, until all was read again.
+        let priced = prices("2026-12-23", Some(3e-6));
+        fs::write(dir.join("late.jsonl"), reply("msg_3", "claude-opus-5-5")).unwrap();
+        f.step(&home, &[], Some(&priced));
+        assert_eq!((says(&f), f.next.is_some()), ((true, 40.0, 1, "2026-12-22".into()), true));
+        let mut steps = 0;
+        while !f.replaced {
+            let before = says(&f);
+            assert!(before.0 && before.3 == "2026-12-22" && steps < 20, "{before:?} at step {steps}");
+            f.step(&home, &[], Some(&priced));
+            steps += 1;
+        }
+        assert_eq!((says(&f), f.next.is_none()), ((true, 43.0, 0, "2026-12-23".into()), true));
+        assert_eq!(f.graph.nodes.len(), 2, "the map is whole at once: {:?}", f.graph.nodes);
+        assert!(f.viz.transcripts.read_bytes() > read);
+
+        // Kept as it was counted: the same prices read nothing again, others do.
+        assert!(f.viz.save(&cache));
+        let mut f = Follower::new(Visualizer::restore(&cache));
+        assert_eq!(f.viz.usage.prices, priced);
+        f.step(&home, &[], Some(&priced));
+        assert_eq!((says(&f), f.next.is_none()), ((true, 43.0, 0, "2026-12-23".into()), true));
+        let mut f = Follower::new(Visualizer::restore(&cache));
+        let dearer = prices("2026-12-24", Some(4e-6));
+        f.step(&home, &[], Some(&dearer));
+        assert_eq!(says(&f), (true, 43.0, 0, "2026-12-23".into()), "what it was counted with, until the reading is over");
+        while f.next.is_some() {
+            f.step(&home, &[], Some(&dearer));
+        }
+        assert_eq!(says(&f), (true, 44.0, 0, "2026-12-24".into()));
+
+        // `follow` puts the new count on disk as soon as it is there, before the next map.
+        let (given, mut counted) = (Arc::new(prices("2026-12-25", Some(5e-6))), 0);
+        let asked = || Some(given.clone());
+        follow(&home, Some(&cache), asked, |_, usage| {
+            if usage.prices_date == given.date {
+                counted += 1;
+                // Another map only comes for something new.
+                fs::write(dir.join(format!("end{counted}.jsonl")), "{\"type\":\"assistant\",\"message\":{\"content\":[]}}\n").unwrap();
+            }
+            counted < 2
+        });
+        assert_eq!(Visualizer::restore(&cache).usage.prices, *given);
+        fs::remove_dir_all(&home).ok();
+    }
+
     /// The first save comes before the sessions are named: the worktrees named after it are saved too.
     #[test]
     fn a_worktree_is_kept_as_soon_as_git_names_it() {
@@ -1569,14 +1711,19 @@ mod tests {
         let reply = r#"{"type":"assistant","timestamp":"2026-11-08T10:01:00Z","message":{"content":[{"type":"text","text":"Done"}]}}"#;
         fs::write(dir.join("aaa.jsonl"), format!("{line}\n{reply}\n")).unwrap();
         let (mut maps, mut last) = (0, Arc::new(Graph::default()));
-        follow(&home, Some(&cache), |g, _| {
-            (maps, last) = (maps + 1, g);
-            if maps == 2 {
-                // A third map only comes for something new.
-                fs::write(dir.join("bbb.jsonl"), format!("{reply}\n")).unwrap();
-            }
-            maps < 3
-        });
+        follow(
+            &home,
+            Some(&cache),
+            || None,
+            |g, _| {
+                (maps, last) = (maps + 1, g);
+                if maps == 2 {
+                    // A third map only comes for something new.
+                    fs::write(dir.join("bbb.jsonl"), format!("{reply}\n")).unwrap();
+                }
+                maps < 3
+            },
+        );
         assert_eq!(last.nodes[0].worktree.as_deref(), worktree.to_str());
         let kept: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
         assert_eq!(kept["worktrees"][worktree.to_str().unwrap()], "app");

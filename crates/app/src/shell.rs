@@ -1375,6 +1375,10 @@ impl Shell {
                 std::fs::remove_file(file.path()).ok();
             }
         }
+        // Fetched again at the next launch: until then, those read today stay in use.
+        if all && let Some(file) = crate::prices::file() {
+            std::fs::remove_file(file).ok();
+        }
         if all || what == Kept::Preferences {
             settings::reset(cx);
             self.relabel_inputs(window, cx);

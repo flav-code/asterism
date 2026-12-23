@@ -1,8 +1,8 @@
 //! Other machines (VMs, servers) whose sessions show beside this computer's. Each is reached with the system's `ssh`,
 //! the way its user reaches it from a terminal (keys, ~/.ssh/config, the SSH agent), and never with a password. A
-//! small agent runs there (`asterism-cli serve`), reads its ~/.claude and sends the map and usage back as patches
-//! (`asterism_core::remote`). It is copied there over the same connection the first time and for each new version,
-//! into ~/.cache/asterism; nothing else on the machine changes.
+//! small agent runs there (`asterism-cli serve`), reads its ~/.claude, counts it with the prices this app gives it and
+//! sends the map and usage back as patches (`asterism_core::remote`). It is copied there over the same connection the
+//! first time and for each new version, into ~/.cache/asterism; nothing else on the machine changes.
 use crate::settings::Machine;
 use asterism_core::graph::{self, Graph, UsageView};
 use asterism_core::remote::{Frame, Mirror};
@@ -267,6 +267,22 @@ struct Platform {
     processor: String,
 }
 
+/// Gives the prices in use to the agent at the other end of this connection, as a line of its input. They are read
+/// with the connection held: whoever writes last writes the latest.
+fn send_prices_to(slot: &Mutex<Option<Child>>) {
+    if let Some(stdin) = locked(slot).as_mut().and_then(|c| c.stdin.as_mut()) {
+        let line = serde_json::to_string(&*crate::prices::current()).expect("prices always serialize");
+        // A connection that is gone gets them when it is back.
+        writeln!(stdin, "{line}").and_then(|()| stdin.flush()).ok();
+    }
+}
+
+/// Gives every machine's agent the prices in use: they changed.
+pub fn send_prices() {
+    let slots: Vec<_> = locked(&WORKERS).values().map(|w| w.ssh.clone()).collect();
+    slots.iter().for_each(|slot| send_prices_to(slot));
+}
+
 /// One connection, until it ends. Ok(Some(platform)) when the agent must be installed first.
 fn session(m: &Machine, lang: &str, stop: &AtomicBool, slot: &Mutex<Option<Child>>) -> Result<Option<Platform>, String> {
     let mut child = ssh(m)
@@ -296,6 +312,9 @@ fn session(m: &Machine, lang: &str, stop: &AtomicBool, slot: &Mutex<Option<Child
         }
         // Whatever the login scripts print before the agent starts is not ours.
         let Ok(frame) = serde_json::from_str::<Frame>(&line) else { continue };
+        if matches!(frame, Frame::Asterism(_)) {
+            send_prices_to(slot);
+        }
         let (map, usage) = (matches!(frame, Frame::Map { .. }), matches!(frame, Frame::Usage { .. }));
         mirror.apply(frame);
         let (g, u) = (map.then(|| Arc::new(mirror.graph.clone())), usage.then(|| Arc::new(mirror.usage.clone())));

@@ -128,7 +128,11 @@ It shows:
 
 Everything stays on the machine. The requests that leave it: now and then, the installed app asks GitHub for
 the latest Asterism release, to offer an update (`ASTERISM_NO_UPDATES=1` turns that off), and for the notes of the
-version that runs, after an update or when you open What's new. What Asterism read of your history (totals per
+version that runs, after an update or when you open What's new. Once a day, the app fetches the
+[public price list](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) LiteLLM keeps on
+GitHub, to value your tokens. That request carries the app's name and version and nothing else, and the prices read are
+kept in `prices.json` next to the settings. `ASTERISM_NO_PRICES=1` turns it off: the prices last read stay in use, or
+the built-in ones. What Asterism read of your history (totals per
 day and model, each session's title and latest move, each worktree's repository) is kept in `history.json` next to its settings, so the next
 launch reads only what is new: delete it and the history is read again. Other machines you add
 are reached over SSH, and only what their agent reads comes back. It never reads process environments, masks anything in a command line that looks

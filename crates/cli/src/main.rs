@@ -3,9 +3,10 @@
 use asterism_core::Monitor;
 use asterism_core::attribute::{OwnerKind, Report};
 use asterism_core::graph::UsageView;
+use asterism_core::usage::Prices;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[tokio::main(flavor = "current_thread")]
@@ -97,15 +98,22 @@ fn print_report(r: &Report) {
 }
 
 /// The agent: this machine's session map and token usage for an app on another computer, read here so only the result
-/// travels: one JSON frame per line on stdout (see `asterism_core::remote`). It stops when its input closes, which is
-/// when the SSH connection is gone.
+/// travels: one JSON frame per line on stdout (see `asterism_core::remote`). Its input gives the app's prices, one JSON
+/// line each time they change: this machine asks nobody for them. It stops when that input closes, which is when the
+/// SSH connection is gone.
 fn serve(args: &[String]) -> ! {
     use asterism_core::remote::{Frame, Sender};
     if let Some(lang) = args.iter().position(|a| a == "--lang").and_then(|i| args.get(i + 1)) {
         asterism_core::i18n::set(lang);
     }
-    std::thread::spawn(|| {
-        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).ok();
+    let prices = Arc::new(Mutex::new(None::<Arc<Prices>>));
+    let given = prices.clone();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            if let Ok(p) = serde_json::from_str(&line) {
+                *given.lock().expect("no thread panics while holding it") = Some(Arc::new(p));
+            }
+        }
         std::process::exit(0);
     });
     let mut out = BufWriter::new(std::io::stdout().lock());
@@ -126,7 +134,9 @@ fn serve(args: &[String]) -> ! {
     let mut last_usage: Option<Arc<UsageView>> = None;
     // Next to the agent itself: a reconnection reads only what the transcripts gained.
     let cache = home.join(".cache/asterism/history.json");
-    asterism_core::graph::follow(&home, cache.parent().is_some_and(Path::is_dir).then_some(cache.as_path()), |graph, usage| {
+    let cache = cache.parent().is_some_and(Path::is_dir).then_some(cache.as_path());
+    let prices = || prices.lock().expect("no thread panics while holding it").clone();
+    asterism_core::graph::follow(&home, cache, prices, |graph, usage| {
         // While the history is first read, the map changes at every step: once a second is enough.
         if !usage.ready && sent.elapsed() < Duration::from_secs(1) {
             return true;

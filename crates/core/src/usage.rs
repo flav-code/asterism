@@ -6,43 +6,148 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// A model's Anthropic API price, in $ per million tokens.
-#[derive(Clone, Copy, Debug)]
-pub struct Price {
-    /// The priced model id (see `model_id`).
-    pub model: &'static str,
+/// What a model's tokens cost, in $ per million.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rates {
     pub input: f64,
     pub output: f64,
     pub cache_read: f64,
+    /// Cache writes kept for 5 minutes, then those kept for an hour.
+    pub cache_write: f64,
+    pub cache_write_1h: f64,
 }
 
-/// Anthropic API prices. Cache writes cost 1.25× input (5-minute TTL) or 2× (1-hour TTL). From the published price
-/// list of 2026-12-21. A model that is not here counts for $0 and is named under the usage tab: add it when it comes out.
-pub const PRICES: &[Price] = &[
-    Price { model: "claude-fable-5-2", input: 8.0, output: 40.0, cache_read: 0.2 },
-    Price { model: "claude-mythos-5-2", input: 8.0, output: 40.0, cache_read: 0.2 },
-    Price { model: "claude-fable-5-1", input: 10.0, output: 50.0, cache_read: 0.25 },
-    Price { model: "claude-mythos-5-1", input: 10.0, output: 50.0, cache_read: 0.25 },
-    Price { model: "claude-fable-5", input: 10.0, output: 50.0, cache_read: 1.0 },
-    Price { model: "claude-mythos-5", input: 10.0, output: 50.0, cache_read: 1.0 },
-    Price { model: "claude-opus-5-6", input: 4.0, output: 20.0, cache_read: 0.2 },
-    Price { model: "claude-opus-5-5", input: 4.0, output: 20.0, cache_read: 0.2 },
-    Price { model: "claude-opus-5", input: 5.0, output: 25.0, cache_read: 0.5 },
-    Price { model: "claude-opus-4-8", input: 5.0, output: 25.0, cache_read: 0.5 },
-    Price { model: "claude-opus-4-7", input: 5.0, output: 25.0, cache_read: 0.5 },
-    Price { model: "claude-opus-4-6", input: 5.0, output: 25.0, cache_read: 0.5 },
-    Price { model: "claude-opus-4-5", input: 5.0, output: 25.0, cache_read: 0.5 },
-    Price { model: "claude-opus-4-1", input: 15.0, output: 75.0, cache_read: 1.5 },
-    Price { model: "claude-opus-4", input: 15.0, output: 75.0, cache_read: 1.5 },
-    Price { model: "claude-sonnet-5-6", input: 2.0, output: 10.0, cache_read: 0.1 },
-    Price { model: "claude-sonnet-5-5", input: 2.0, output: 10.0, cache_read: 0.1 },
-    Price { model: "claude-sonnet-5", input: 2.0, output: 10.0, cache_read: 0.2 },
-    Price { model: "claude-sonnet-4-6", input: 3.0, output: 15.0, cache_read: 0.3 },
-    Price { model: "claude-sonnet-4-5", input: 3.0, output: 15.0, cache_read: 0.3 },
-    Price { model: "claude-sonnet-4", input: 3.0, output: 15.0, cache_read: 0.3 },
-    Price { model: "claude-haiku-5-5", input: 0.1, output: 0.5, cache_read: 0.01 },
-    Price { model: "claude-haiku-4-5", input: 1.0, output: 5.0, cache_read: 0.1 },
+/// A model's Anthropic API price.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Price {
+    pub rates: Rates,
+    /// What fast mode multiplies the price by.
+    pub fast: f64,
+    pub long: Option<LongPrompt>,
+}
+
+/// The rates of a whole request whose prompt, cache included, has more tokens than `above`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LongPrompt {
+    pub above: u64,
+    pub rates: Rates,
+}
+
+/// The price of each model, by priced id (see `model_id`), and the day they were read. A model that is not here counts
+/// for $0 and is named under the usage tab.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Prices {
+    /// "YYYY-MM-DD".
+    pub date: String,
+    models: BTreeMap<String, Price>,
+}
+
+/// The published prices of `BUILT_IN_DATE`: input, output, cache read. They count for what the public list lacks, and
+/// for everything until it was fetched once.
+const BUILT_IN: &[(&str, f64, f64, f64)] = &[
+    ("claude-fable-5-2", 8.0, 40.0, 0.2),
+    ("claude-mythos-5-2", 8.0, 40.0, 0.2),
+    ("claude-fable-5-1", 10.0, 50.0, 0.25),
+    ("claude-mythos-5-1", 10.0, 50.0, 0.25),
+    ("claude-fable-5", 10.0, 50.0, 1.0),
+    ("claude-mythos-5", 10.0, 50.0, 1.0),
+    ("claude-opus-5-6", 4.0, 20.0, 0.2),
+    ("claude-opus-5-5", 4.0, 20.0, 0.2),
+    ("claude-opus-5", 5.0, 25.0, 0.5),
+    ("claude-opus-4-8", 5.0, 25.0, 0.5),
+    ("claude-opus-4-7", 5.0, 25.0, 0.5),
+    ("claude-opus-4-6", 5.0, 25.0, 0.5),
+    ("claude-opus-4-5", 5.0, 25.0, 0.5),
+    ("claude-opus-4-1", 15.0, 75.0, 1.5),
+    ("claude-opus-4", 15.0, 75.0, 1.5),
+    ("claude-sonnet-5-6", 2.0, 10.0, 0.1),
+    ("claude-sonnet-5-5", 2.0, 10.0, 0.1),
+    ("claude-sonnet-5", 2.0, 10.0, 0.2),
+    ("claude-sonnet-4-6", 3.0, 15.0, 0.3),
+    ("claude-sonnet-4-5", 3.0, 15.0, 0.3),
+    ("claude-sonnet-4", 3.0, 15.0, 0.3),
+    ("claude-haiku-5-5", 0.1, 0.5, 0.01),
+    ("claude-haiku-4-5", 1.0, 5.0, 0.1),
 ];
+const BUILT_IN_DATE: &str = "2026-12-21";
+/// Fast mode costs twice, where the list does not say.
+const FAST: f64 = 2.0;
+
+/// Cache writes cost 1.25× the input (kept 5 minutes) or 2× (an hour), where the list does not say.
+fn rates(input: f64, output: f64, cache_read: f64) -> Rates {
+    Rates { input, output, cache_read, cache_write: input * 1.25, cache_write_1h: input * 2.0 }
+}
+
+impl Default for Prices {
+    fn default() -> Self {
+        let mut models: BTreeMap<String, Price> = BUILT_IN
+            .iter()
+            .map(|&(model, i, o, cr)| (model.to_string(), Price { rates: rates(i, o, cr), fast: FAST, long: None }))
+            .collect();
+        if let Some(p) = models.get_mut("claude-haiku-5-5") {
+            p.long = Some(LongPrompt { above: 100_000, rates: rates(0.5, 2.5, 0.05) });
+        }
+        Prices { date: BUILT_IN_DATE.into(), models }
+    }
+}
+
+impl Prices {
+    /// The Anthropic rows of LiteLLM's public list, read on `date`; none when it has no usable one. A row without a
+    /// valid input, output or cache read price is left out.
+    #[must_use]
+    pub fn from_list(list: &Value, date: &str) -> Option<Prices> {
+        let mut models = BTreeMap::new();
+        for (key, row) in list.as_object()? {
+            if row.get("litellm_provider").and_then(Value::as_str) != Some("anthropic") {
+                continue;
+            }
+            let (id, Some(price)) = (model_id(key), listed(row)) else { continue };
+            // "claude-opus-4-6" says it for "claude-opus-4-6-20260205" too, whichever comes first.
+            if id == key || !models.contains_key(id) {
+                models.insert(id.to_string(), price);
+            }
+        }
+        (!models.is_empty()).then(|| Prices { date: date.to_string(), models })
+    }
+
+    /// These prices with the built-in ones for the models they lack. The newer of the two wins: a list kept on disk
+    /// can be older than this version.
+    #[must_use]
+    pub fn with_built_in(self) -> Prices {
+        let built_in = Prices::default();
+        let (mut older, newer) = if self.date < built_in.date { (self, built_in) } else { (built_in, self) };
+        older.models.extend(newer.models);
+        Prices { date: newer.date, models: older.models }
+    }
+
+    /// The price of a model, as a transcript names it.
+    #[must_use]
+    pub fn get(&self, model: &str) -> Option<&Price> {
+        self.models.get(model_id(model))
+    }
+}
+
+/// The price a row of the list gives, from its $ per token.
+fn listed(row: &Value) -> Option<Price> {
+    // Rounded to a millionth of a $: 4e-6 a token is 4 $ per million, not 3.9999999999999996.
+    let valid = |v: &Value| v.as_f64().map(|x| (x * 1e12).round() / 1e6).filter(|x| x.is_finite() && *x >= 0.0);
+    let read = |suffix: &str| {
+        let price = |name: &str| row.get(format!("{name}{suffix}")).and_then(valid);
+        let base = rates(price("input_cost_per_token")?, price("output_cost_per_token")?, price("cache_read_input_token_cost")?);
+        Some(Rates {
+            cache_write: price("cache_creation_input_token_cost").unwrap_or(base.cache_write),
+            cache_write_1h: price("cache_creation_input_token_cost_above_1hr").unwrap_or(base.cache_write_1h),
+            ..base
+        })
+    };
+    let above = |k: &String| k.strip_prefix("input_cost_per_token_above_")?.strip_suffix("k_tokens")?.parse::<u32>().ok();
+    let long = match row.as_object()?.keys().filter_map(above).min() {
+        Some(k) => Some(LongPrompt { above: u64::from(k) * 1000, rates: read(&format!("_above_{k}k_tokens"))? }),
+        None => None,
+    };
+    let fast = row.pointer("/provider_specific_entry/fast").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
+    Some(Price { rates: read("")?, fast: fast.unwrap_or(FAST), long })
+}
 
 /// "claude-opus-4-8[1m]" or "claude-haiku-4-5-20251001" → the priced id.
 #[must_use]
@@ -70,18 +175,14 @@ fn n(u: &Value, k: &str) -> f64 {
     u.get(k).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
-/// The API price of one reply's usage, None for a model without a known price.
-pub fn cost(model: &str, u: &Value) -> Option<f64> {
-    let id = model_id(model);
-    let &Price { input, output, cache_read: read, .. } = PRICES.iter().find(|p| p.model == id)?;
+/// What one reply's usage costs at this price.
+fn cost(price: &Price, u: &Value) -> f64 {
     let (i, o, cr, cw) =
         (n(u, "input_tokens"), n(u, "output_tokens"), n(u, "cache_read_input_tokens"), n(u, "cache_creation_input_tokens"));
     let cw1h = u.pointer("/cache_creation/ephemeral_1h_input_tokens").and_then(Value::as_f64).unwrap_or(0.0);
-    let mut k = if u.get("speed").and_then(Value::as_str) == Some("fast") { 2.0 } else { 1.0 }; // fast mode costs twice
-    if id == "claude-haiku-5-5" && i + cr + cw > 100e3 {
-        k *= 5.0; // long-prompt Haiku 5.5 rate
-    }
-    Some(k * (i * input + o * output + cr * read + (cw - cw1h) * input * 1.25 + cw1h * input * 2.0) / 1e6)
+    let k = if u.get("speed").and_then(Value::as_str) == Some("fast") { price.fast } else { 1.0 };
+    let r = price.long.filter(|l| i + cr + cw > l.above as f64).map_or(price.rates, |l| l.rates);
+    k * (i * r.input + o * r.output + cr * r.cache_read + (cw - cw1h) * r.cache_write + cw1h * r.cache_write_1h) / 1e6
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -191,6 +292,8 @@ mod pairs {
 /// Everything counted so far, across all transcripts.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Usage {
+    /// What its dollars were counted with.
+    pub prices: Prices,
     seen: HashSet<String>,
     tool_ids: HashSet<String>,
     #[serde(with = "pairs")]
@@ -210,8 +313,8 @@ pub struct Usage {
 }
 
 /// A usage of `model` as totals, at its API price when it is known. An advisor call is no reply: `n_replies` is 0.
-fn totals(model: &str, u: &Value, n_replies: u64) -> Totals {
-    let usd = cost(model, u);
+fn totals(prices: &Prices, model: &str, u: &Value, n_replies: u64) -> Totals {
+    let usd = prices.get(model).map(|p| cost(p, u));
     Totals {
         i: n(u, "input_tokens") as u64,
         o: n(u, "output_tokens") as u64,
@@ -252,7 +355,7 @@ impl Usage {
         else {
             return;
         };
-        let own = totals(model, u, 1);
+        let own = totals(&self.prices, model, u, 1);
         // A continued transcript can start with a copy of a real reply whose counters are all zero.
         if model == "<synthetic>" || own.all() == 0 {
             return;
@@ -263,7 +366,7 @@ impl Usage {
             if it.get("type").and_then(Value::as_str) == Some("advisor_message")
                 && let Some(advisor) = it.get("model").and_then(Value::as_str)
             {
-                parts.push((advisor.to_string(), totals(advisor, it, 0)));
+                parts.push((advisor.to_string(), totals(&self.prices, advisor, it, 0)));
             }
         }
         parts.retain(|(_, t)| t.all() > 0);
@@ -336,6 +439,12 @@ impl Usage {
         }
     }
 
+    /// Whether every model counted so far costs the same with `prices`: its dollars are then right with them too.
+    #[must_use]
+    pub fn same_with(&self, prices: &Prices) -> bool {
+        self.day.keys().all(|k| self.prices.get(&k.model) == prices.get(&k.model))
+    }
+
     /// Drops minutes older than two hours.
     pub fn trim_minutes(&mut self, now_ms: u64) {
         let keep = now_ms / 60_000 - 120;
@@ -348,28 +457,97 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// LiteLLM's list on 2026-12-22: its Anthropic rows, whole for three models, and two of other providers.
+    fn list() -> Value {
+        serde_json::from_str(include_str!("../tests/fixtures/prices.json")).unwrap()
+    }
+
     #[test]
     fn prices() {
+        let p = Prices::default();
+        let cost = |model: &str, u: Value| p.get(model).map(|p| cost(p, &u));
         let close = |a: Option<f64>, b: f64| assert!((a.unwrap() - b).abs() < 1e-9, "{a:?} vs {b}");
-        close(cost("claude-opus-5-5", &json!({ "output_tokens": 1e6 })), 20.0);
-        close(cost("claude-opus-5-5", &json!({ "cache_read_input_tokens": 1e6 })), 0.2);
-        close(cost("claude-opus-5-5", &json!({ "output_tokens": 1e6, "speed": "fast" })), 40.0);
+        close(cost("claude-opus-5-5", json!({ "output_tokens": 1e6 })), 20.0);
+        close(cost("claude-opus-5-5", json!({ "cache_read_input_tokens": 1e6 })), 0.2);
+        close(cost("claude-opus-5-5", json!({ "output_tokens": 1e6, "speed": "fast" })), 40.0);
         close(
             cost(
                 "claude-opus-4-8[1m]",
-                &json!({ "cache_creation_input_tokens": 1e6, "cache_creation": { "ephemeral_1h_input_tokens": 1e6 } }),
+                json!({ "cache_creation_input_tokens": 1e6, "cache_creation": { "ephemeral_1h_input_tokens": 1e6 } }),
             ),
             10.0,
         );
-        close(cost("claude-haiku-5-5", &json!({ "input_tokens": 2e5 })), 0.1);
-        close(cost("claude-fable-5-2", &json!({ "input_tokens": 1e6, "output_tokens": 1e6, "cache_read_input_tokens": 1e6 })), 48.2);
-        close(cost("claude-mythos-5-2", &json!({ "output_tokens": 1e6, "speed": "fast" })), 80.0);
-        close(cost("claude-sonnet-5-5", &json!({ "cache_read_input_tokens": 1e6 })), 0.1);
-        close(cost("claude-opus-5-6", &json!({ "output_tokens": 1e6, "cache_read_input_tokens": 1e6 })), 20.2);
-        close(cost("claude-sonnet-5-6", &json!({ "output_tokens": 1e6, "cache_read_input_tokens": 1e6 })), 10.1);
-        close(cost("claude-opus-4-1-20250805", &json!({ "output_tokens": 1e6 })), 75.0);
-        assert_eq!(cost("gpt-9", &json!({ "output_tokens": 1 })), None);
+        // Over 100,000 tokens of prompt, cache included, the whole request costs more.
+        close(cost("claude-haiku-5-5", json!({ "input_tokens": 1e5 })), 0.01);
+        close(cost("claude-haiku-5-5", json!({ "input_tokens": 2e5 })), 0.1);
+        close(cost("claude-haiku-5-5", json!({ "input_tokens": 1, "cache_read_input_tokens": 1e5, "output_tokens": 1e6 })), 2.5050005);
+        close(cost("claude-fable-5-2", json!({ "input_tokens": 1e6, "output_tokens": 1e6, "cache_read_input_tokens": 1e6 })), 48.2);
+        close(cost("claude-mythos-5-2", json!({ "output_tokens": 1e6, "speed": "fast" })), 80.0);
+        close(cost("claude-sonnet-5-5", json!({ "cache_read_input_tokens": 1e6 })), 0.1);
+        close(cost("claude-opus-5-6", json!({ "output_tokens": 1e6, "cache_read_input_tokens": 1e6 })), 20.2);
+        close(cost("claude-sonnet-5-6", json!({ "output_tokens": 1e6, "cache_read_input_tokens": 1e6 })), 10.1);
+        close(cost("claude-opus-4-1-20250805", json!({ "output_tokens": 1e6 })), 75.0);
+        assert_eq!(cost("gpt-9", json!({ "output_tokens": 1 })), None);
         assert_eq!(model_id("claude-haiku-4-5-20251001"), "claude-haiku-4-5");
+    }
+
+    #[test]
+    fn the_public_list_is_read() {
+        let (p, built_in) = (Prices::from_list(&list(), "2026-12-22").unwrap(), Prices::default());
+        // Equal to the built-in prices, the long-prompt rate of Haiku and the fast mode the list lacks for Opus 5.6 too.
+        let known: Vec<&str> = p.models.keys().map(String::as_str).filter(|m| built_in.models.contains_key(*m)).collect();
+        assert_eq!(known.len(), built_in.models.len() - 3, "all but Opus 4, Opus 4.1 and Sonnet 4: {known:?}");
+        for m in known {
+            assert_eq!(p.models[m], built_in.models[m], "{m}");
+        }
+        let long = p.get("claude-haiku-5-5").unwrap().long.unwrap();
+        assert_eq!((long.above, long.rates.output, long.rates.cache_write_1h), (100_000, 2.5, 1.0));
+        assert_eq!(p.get("claude-opus-5-6").unwrap().fast, 2.0);
+        assert!(p.models.keys().all(|m| m.starts_with("claude-")), "no other provider: {:?}", p.models.keys());
+
+        // What the list lacks keeps its built-in price, what it alone has gets one, and the date is the list's.
+        let all = p.clone().with_built_in();
+        assert_eq!((all.date.as_str(), all.get("claude-opus-4"), all.models.len()), ("2026-12-22", built_in.get("claude-opus-4"), 24));
+        assert_eq!(all.get("claude-mythos-preview").map(|p| p.rates.output), Some(50.0));
+        // Kept from before this version's own prices, it only adds to them.
+        let mut old = Prices { date: "2026-12-01".into(), ..p };
+        old.models.get_mut("claude-opus-5-6").unwrap().rates.input = 9.0;
+        let all = old.with_built_in();
+        assert_eq!((all.date.as_str(), all.get("claude-opus-5-6")), (BUILT_IN_DATE, built_in.get("claude-opus-5-6")));
+        assert!(all.get("claude-mythos-preview").is_some());
+    }
+
+    #[test]
+    fn broken_rows_are_left_out() {
+        let row = |more: Value| {
+            let mut row = json!({ "litellm_provider": "anthropic", "input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6,
+                "cache_read_input_token_cost": 1e-7 });
+            row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            row
+        };
+        let read = |list: Value| Prices::from_list(&list, "2026-12-22");
+        let p = read(json!({
+            "claude-a-20260101": row(json!({ "input_cost_per_token": 7e-6 })),
+            "claude-a": row(json!({ "provider_specific_entry": { "fast": 6 } })),
+            "claude-b-20260101": row(json!({ "cache_creation_input_token_cost": 3e-6 })),
+            "claude-no-output": row(json!({ "output_cost_per_token": null })),
+            "claude-negative": row(json!({ "cache_read_input_token_cost": -1e-7 })),
+            "claude-text": row(json!({ "input_cost_per_token": "1e-6" })),
+            "claude-too-big": row(json!({ "input_cost_per_token": 1e300 })),
+            "claude-half-long": row(json!({ "input_cost_per_token_above_200k_tokens": 2e-6 })),
+            "claude-elsewhere": row(json!({ "litellm_provider": "bedrock" })),
+            "sample_spec": "text",
+        }))
+        .unwrap();
+        assert_eq!(p.models.keys().collect::<Vec<_>>(), ["claude-a", "claude-b"]);
+        // Its own row before a dated one's. Missing cache writes are 1.25× and 2× the input.
+        let want = Rates { input: 1.0, output: 5.0, cache_read: 0.1, cache_write: 1.25, cache_write_1h: 2.0 };
+        assert_eq!(p.models["claude-a"], Price { rates: want, fast: 6.0, long: None });
+        assert_eq!(p.models["claude-b"], Price { rates: Rates { cache_write: 3.0, ..want }, fast: 2.0, long: None });
+
+        assert_eq!(read(json!({ "claude-negative": row(json!({ "output_cost_per_token": -1 })) })), None, "no usable row");
+        assert_eq!(read(json!({ "gpt-9": row(json!({ "litellm_provider": "openai" })) })), None);
+        assert_eq!(read(json!([1, 2])), None);
     }
 
     #[test]

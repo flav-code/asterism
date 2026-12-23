@@ -143,6 +143,11 @@ fn parse_day(k: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(k.get(..10)?, "%Y-%m-%d").ok()
 }
 
+/// The day of the prices in use, as the footer says it ("22 Dec 2026").
+fn prices_day(k: &str) -> String {
+    parse_day(k).map(|d| d.format(&i18n::names(&d, "%-d %b %Y")).to_string()).unwrap_or_default()
+}
+
 /// Ticks for a value axis from 0, about `count` of them, on round steps (d3's `nice`).
 fn nice_ticks(max: f64, count: f64) -> Vec<f64> {
     let max = if max > 0.0 { max } else { 1.0 };
@@ -1367,7 +1372,7 @@ impl Render for DashView {
                     .text_size(px(11.5))
                     .text_color(faint())
                     .line_height(px(17.0))
-                    .child(t!("dash.footer", unpriced = unpriced).into_owned()),
+                    .child(t!("dash.footer", date = prices_day(&u.prices_date), unpriced = unpriced).into_owned()),
             );
 
         let tip = self.hover.map(|h| {
@@ -1455,10 +1460,11 @@ impl Render for DashView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Metric, Range, compute, nice_ticks, pretty_model, short, usd};
+    use super::{Metric, Range, compute, nice_ticks, pretty_model, prices_day, short, usd};
     use asterism_core::graph::{DayRow, NodeKind, SessionUsage, UsageView};
     use asterism_core::usage::Totals;
     use chrono::Local;
+    use rust_i18n::t;
     use std::collections::BTreeMap;
 
     #[test]
@@ -1507,9 +1513,12 @@ mod tests {
         assert_eq!(pretty_model("claude-fable-5"), "Fable 5");
         assert_eq!(nice_ticks(2226.0, 4.0), vec![0.0, 500.0, 1000.0, 1500.0, 2000.0, 2500.0]);
         // The only test here that reads text, so switching the language races with nothing.
+        let footer = || t!("dash.footer", date = prices_day("2026-12-22"), unpriced = "").into_owned();
         asterism_core::i18n::set("fr");
-        let (fr_usd, fr_big, fr_short) = (usd(9.92), usd(29555.4), short(6.6e6));
+        let (fr_usd, fr_big, fr_short, fr_footer) = (usd(9.92), usd(29555.4), short(6.6e6), footer());
         asterism_core::i18n::set("en");
+        assert!(fr_footer.contains("(prix publics du 22 déc. 2026\u{a0}:"), "{fr_footer}");
+        assert!(footer().contains("(public prices of 22 Dec 2026:"), "{}", footer());
         assert_eq!((fr_usd.as_str(), fr_big.as_str(), fr_short.as_str()), ("9,92\u{a0}$", "29\u{a0}555\u{a0}$", "6,6\u{a0}M"));
     }
 }
