@@ -1,12 +1,20 @@
-# Publishes a release when a version tag is pushed (git tag v0.2.0 && git push origin v0.2.0):
-# the macOS disk images (Apple silicon and Intel) and the Windows installer, attached to a GitHub release.
-# The app's own updater reads that release. Run by hand, it builds everything but publishes nothing.
+# Publishes a release when a new version reaches dev: raise `version` in Cargo.toml (and Cargo.lock) and merge it.
+# A push to dev whose version has no v<version> tag yet builds the macOS disk images (Apple silicon and Intel), the
+# Windows installer and the Linux agents, and attaches them to a GitHub release, which makes the tag on that commit.
+# The app's own updater reads that release. Any other push to dev stops after the check job.
+# A version tag pushed by hand still releases; run by hand, it builds everything but publishes nothing.
 name: Release
 
 on:
   push:
+    branches: [dev]
     tags: ["v*"]
   workflow_dispatch:
+
+# One push to dev at a time: the next one looks for the tag once the release before it is out. Only the newest push
+# waits: a version bump that waited is released from the push that took its place.
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
 
 permissions:
   contents: write
@@ -19,19 +27,27 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
+      build: ${{ steps.v.outputs.build }}
     steps:
       - uses: actions/checkout@v5
       - id: v
-        name: The tag matches the version in Cargo.toml
+        name: The version in Cargo.toml matches the tag, or has none yet
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ -z "$version" ]; then echo "no version in Cargo.toml"; exit 1; fi
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "tag $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ]; then
+            tagged=$(git ls-remote origin "refs/tags/v$version")
+            if [ -n "$tagged" ]; then echo "v$version has its tag: nothing to release"; exit 0; fi
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
 
   macos:
     needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: macos-latest
     strategy:
       matrix:
@@ -50,6 +66,7 @@ jobs:
 
   windows:
     needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -143,6 +160,7 @@ jobs:
   # The agent the app copies over SSH to other machines (VMs, servers): static, so any Linux runs it.
   agents:
     needs: check
+    if: needs.check.outputs.build == 'true'
     strategy:
       matrix:
         include:
@@ -198,16 +216,20 @@ jobs:
           merge-multiple: true
       # A run by hand stops here: it has fetched what the jobs above built, and publishes nothing.
       - name: Release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           v=${{ needs.check.outputs.version }}
-          TAG=$GITHUB_REF_NAME
+          TAG=v$v
+          if [ "$GITHUB_REF_TYPE" = branch ]; then
+            tagged=$(git -C src ls-remote origin "refs/tags/$TAG")
+            if [ -n "$tagged" ]; then echo "$TAG was made during the build: the run it started publishes it"; exit 0; fi
+          fi
           # What's new: the feat and fix commits since the release before, as the app reads them after an update
           # ("## What's new", then "### New" and "### Fixed" with one "- " line each).
-          prev=$(git -C src describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)
-          lines() { git -C src log --reverse --format=%s "${prev:+$prev..}$TAG" | sed -nE "s/^$1(\([^)]*\))?!?: (.+)$/- \u\2/p"; }
+          prev=$(git -C src describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+          lines() { git -C src log --reverse --format=%s "${prev:+$prev..}HEAD" | sed -nE "s/^$1(\([^)]*\))?!?: (.+)$/- \u\2/p"; }
           new=$(lines feat); fixed=$(lines fix)
           {
             echo "## What's new"; echo
@@ -244,5 +266,6 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" * --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" * --repo "$GITHUB_REPOSITORY" --title "Asterism $v" --notes-file ../notes.md --generate-notes
+            # Makes the tag too, on the commit that was built, when it is not there yet.
+            gh release create "$TAG" * --target "$(git -C ../src rev-parse HEAD)" --repo "$GITHUB_REPOSITORY" --title "Asterism $v" --notes-file ../notes.md --generate-notes
           fi
