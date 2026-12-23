@@ -63,6 +63,13 @@ pub const LAYOUT_FILE: &str = "positions-by-range-3.json";
 const COMET: Duration = Duration::from_millis(1300);
 const RIPPLE: Duration = Duration::from_millis(1000);
 
+/// How far the map zooms out and in; out, always to half the scale that shows the whole map too (see `zoom_step`).
+const MIN_ZOOM: f32 = 0.03;
+const MAX_ZOOM: f32 = 12.0;
+/// Where titles and counts stop growing with the map: GPUI keeps every size of a letter it drew, and a longer title
+/// would not fit the window.
+const MAX_TEXT_ZOOM: f32 = 5.0;
+
 /// Where each session was last laid out, per range.
 type Places = HashMap<String, HashMap<String, (f32, f32)>>;
 
@@ -191,6 +198,24 @@ fn jitter(id: &str) -> (f32, f32) {
 /// integer: an `f32` as large as the time since 1970 only moves every 131 seconds.
 fn breath(now_ms: u64) -> f32 {
     ((now_ms % 1800) as f32 / 1800.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5
+}
+
+/// The scale `by` times `k`, within the limits, on a map that fits its window at `fit`. A map left below the lower limit
+/// stays where it is or zooms in, never the other way than asked.
+fn zoom_step(k: f32, by: f32, fit: f32) -> f32 {
+    (k * by).clamp(MIN_ZOOM.min(fit / 2.0).min(k), MAX_ZOOM)
+}
+
+/// Which bubble is at the point `at`, or within 4 pixels of it at scale `k`, of those given by their middle, their radius
+/// and whether they are a subagent. A session goes first: zoomed out, its subagents are closer to it than a pointer can
+/// tell.
+fn nearest(at: (f32, f32), k: f32, bubbles: impl Iterator<Item = ((f32, f32), f32, bool)>) -> Option<usize> {
+    bubbles
+        .enumerate()
+        .map(|(b, ((x, y), r, agent))| (b, agent, (x - at.0).hypot(y - at.1), r))
+        .filter(|&(_, _, d, r)| d < r + 4.0 / k)
+        .min_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))
+        .map(|(b, ..)| b)
 }
 
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
@@ -575,11 +600,12 @@ impl MapView {
         move || write_places(&written, version, &places, &settings::data_dir())
     }
 
-    fn do_fit(&mut self) {
+    /// The scale and the offset that show the whole map; None while the canvas has no size, or the map no bubble.
+    fn fit(&self) -> Option<(f32, f32, f32)> {
         let size = self.canvas.get().size;
         let (w, h) = (f32::from(size.width), f32::from(size.height));
         if self.sim.bodies.is_empty() || w < 10.0 {
-            return;
+            return None;
         }
         let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for b in &self.sim.bodies {
@@ -588,11 +614,20 @@ impl MapView {
         // Keep clear of the Titles switch above and the legend below.
         let (top, bottom) = (52.0, 150.0);
         let ah = (h - top - bottom).max(200.0);
-        self.k = (0.9 / ((x1 - x0 + 120.0) / w).max((y1 - y0 + 70.0) / ah)).min(1.2);
-        self.tx = w / 2.0 - self.k * (x0 + x1) / 2.0;
-        self.ty = top + ah / 2.0 - 10.0 - self.k * (y0 + y1) / 2.0;
+        let k = (0.9 / ((x1 - x0 + 120.0) / w).max((y1 - y0 + 70.0) / ah)).min(1.2);
+        Some((k, w / 2.0 - k * (x0 + x1) / 2.0, top + ah / 2.0 - 10.0 - k * (y0 + y1) / 2.0))
+    }
+
+    fn do_fit(&mut self) {
+        let Some(fit) = self.fit() else { return };
+        (self.k, self.tx, self.ty) = fit;
         self.fit_pending = false;
         self.zoom = None;
+    }
+
+    /// Where a zoom from `k` by this much ends: the wheel and the pinch stop at the same limits.
+    fn zoom_to(&self, k: f32, by: f32) -> f32 {
+        zoom_step(k, by, self.fit().map_or(1.0, |(fit, ..)| fit))
     }
 
     fn to_data(&self, p: Point<Pixels>) -> (f32, f32) {
@@ -607,17 +642,8 @@ impl MapView {
     }
 
     fn hit(&self, p: Point<Pixels>) -> Option<usize> {
-        let (x, y) = self.to_data(p);
-        let mut best = None;
-        let mut best_d = f32::MAX;
-        for (b, body) in self.sim.bodies.iter().enumerate() {
-            let d = (body.x - x).hypot(body.y - y);
-            let reach = self.radius[b] + 4.0 / self.k;
-            if d < reach && d < best_d {
-                (best, best_d) = (Some(b), d);
-            }
-        }
-        best
+        let bubbles = self.sim.bodies.iter().zip(&self.radius).zip(&self.shown.nodes);
+        nearest(self.to_data(p), self.k, bubbles.map(|((b, &r), n)| ((b.x, b.y), r, n.kind == NodeKind::Agent)))
     }
 
     fn neighbours(&self, b: usize) -> HashSet<usize> {
@@ -956,7 +982,7 @@ impl MapView {
     fn place_titles(&mut self, near: Option<&HashSet<usize>>, selected: Option<usize>, far: bool, window: &Window) -> Vec<Label> {
         let (k, view) = (self.k, window.viewport_size());
         let dim = |b: usize| near.is_some_and(|n| !n.contains(&b));
-        let font_px = 10.5 * k.max(1.0);
+        let font_px = 10.5 * k.clamp(1.0, MAX_TEXT_ZOOM);
         let h = font_px * 1.25;
         let mut fades = std::mem::take(&mut self.title_fades);
         fades.begin();
@@ -1085,6 +1111,7 @@ impl MapView {
             let rect = Bounds::new(point(p.x - px(text.len() as f32 * 4.5), p.y), size(px(text.len() as f32 * 9.0), px(14.0)));
             if !kept.covers(&rect, None) && !cores.covers(&rect, None) {
                 let size = 11.0 * k.clamp(1.0, 1.4);
+                kept.add(b, rect); // zoomed out, the projects are closer to each other than their names are wide
                 labels.insert(0, Label { at: p, text, size, color: faint(), centered: true, weight: FontWeight::SEMIBOLD });
             }
         }
@@ -1277,7 +1304,7 @@ impl Render for MapView {
                 scene.badges.push(Badge { center: point(c.x + px(d), c.y + px(d)), radius: br, icon, opacity: op });
             }
             if !self.shown.holds[b].is_empty() {
-                let size = r.max(9.0);
+                let size = (self.radius[b] * k.min(MAX_TEXT_ZOOM)).max(9.0);
                 scene.counts.push(Label {
                     at: point(c.x, c.y - px(size * 0.625)),
                     text: self.shown.holds[b].len().to_string().into(),
@@ -1429,7 +1456,7 @@ impl Render for MapView {
                     m.zoom = None;
                     (m.tx, m.ty) = (m.tx + f32::from(d.x), m.ty + f32::from(d.y));
                 } else {
-                    let to = (m.zoom.map_or(m.k, |z| z.to) * (f32::from(d.y) * 0.003).exp()).clamp(0.12, 5.0);
+                    let to = m.zoom_to(m.zoom.map_or(m.k, |z| z.to), (f32::from(d.y) * 0.003).exp());
                     if e.delta.precise() || glide::off() {
                         m.zoom = None;
                         m.zoom_at(to, at);
@@ -1444,7 +1471,7 @@ impl Render for MapView {
                 let o = m.canvas.get().origin;
                 let at = (f32::from(e.position.x - o.x), f32::from(e.position.y - o.y));
                 m.zoom = None;
-                m.zoom_at((m.k * (1.0 + e.delta)).clamp(0.12, 5.0), at);
+                m.zoom_at(m.zoom_to(m.k, 1.0 + e.delta), at);
                 cx.notify();
             }))
             .child(
@@ -1506,7 +1533,10 @@ fn legend_items() -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bounds, Grid, LAYOUT_FILE, Pixels, Places, Point, breath, on_screen, point, px, reach, size, write_places};
+    use super::{
+        Bounds, Grid, LAYOUT_FILE, MAX_ZOOM, MIN_ZOOM, Pixels, Places, Point, breath, nearest, on_screen, point, px, reach, size,
+        write_places, zoom_step,
+    };
     use std::sync::Mutex;
 
     fn at(x: f32, y: f32) -> Point<Pixels> {
@@ -1545,6 +1575,39 @@ mod tests {
             found += usize::from(all);
         }
         assert!(found > 30 && found < 270, "{found}: both answers should come up");
+    }
+
+    #[test]
+    fn zoom_steps_stop_at_the_limits() {
+        // A wheel notch, a pinch, and one larger than any hand makes.
+        for by in [0.9, 0.5, -3.0] {
+            let out = |fit: f32| (0..200).fold(fit, |k, _| zoom_step(k, by, fit));
+            assert_eq!(out(0.4), MIN_ZOOM);
+            assert_eq!(out(0.02), 0.01, "a map that fits at less: half of it, with room around");
+        }
+        for by in [1.1, 1.5, 1e9] {
+            assert_eq!((0..200).fold(0.4, |k, _| zoom_step(k, by, 0.4)), MAX_ZOOM);
+        }
+        assert_eq!(zoom_step(1.0, 1.1, 0.4), 1.1, "between the limits, the step as asked");
+    }
+
+    #[test]
+    fn a_zoom_never_goes_the_other_way() {
+        // Fitted at 0.01, then the window grew or bubbles left: the lower limit is above the scale now.
+        assert_eq!(zoom_step(0.01, 0.9, 0.4), 0.01);
+        assert_eq!(zoom_step(0.01, 1.1, 0.4), 0.01 * 1.1);
+        assert!(zoom_step(0.02, 0.9, 0.02) < 0.02, "fitted below 0.03, it still zooms out");
+    }
+
+    #[test]
+    fn a_click_hits_the_session_under_it_at_both_ends() {
+        // A session with a subagent next to it, and another session.
+        let bubbles = [((0.0, 0.0), 14.0, false), ((36.0, 0.0), 3.4, true), ((400.0, 0.0), 14.0, false)];
+        let hit = |k: f32, x: f32| nearest((x / k, 0.0), k, bubbles.into_iter());
+        // At 0.03 the subagent is a pixel from its session, and the other session twelve.
+        assert_eq!((hit(MIN_ZOOM, 0.0), hit(MIN_ZOOM, 1.0), hit(MIN_ZOOM, 12.0)), (Some(0), Some(0), Some(2)));
+        assert_eq!((hit(1.0, 0.0), hit(1.0, 36.0), hit(1.0, 25.0)), (Some(0), Some(1), None));
+        assert_eq!((hit(MAX_ZOOM, 165.0), hit(MAX_ZOOM, 180.0), hit(MAX_ZOOM, 432.0)), (Some(0), None, Some(1)));
     }
 
     #[test]
