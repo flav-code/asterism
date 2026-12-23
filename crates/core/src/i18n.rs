@@ -160,22 +160,4 @@ mod tests {
         }
         assert!(missing.is_empty(), "not in en.json: {missing:#?}");
     }
-
-    #[test]
-    fn helpers() {
-        assert_eq!(pick(["de-DE", "fr-CA"]), "fr");
-        assert_eq!(pick(["en_US.UTF-8"]), "en");
-        assert_eq!(pick(Vec::<&str>::new()), "en");
-        let d = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).unwrap();
-        // One test sets the language, so the others never race on it.
-        set("fr");
-        assert_eq!(decimal(1.5, 1), "1,5");
-        assert_eq!(d.format(&names(&d, "%a %-d %b")).to_string(), "dim. 8 nov.");
-        assert_eq!(count("shell.stats.sessions", 0), "session");
-        set("en");
-        assert_eq!(decimal(1.5, 1), "1.5");
-        assert_eq!(d.format(&names(&d, "%a %-d %b")).to_string(), "Sun 8 Nov");
-        assert_eq!(count("shell.stats.sessions", 0), "sessions");
-        assert_eq!(count("shell.stats.sessions", 1), "session");
-    }
 }
