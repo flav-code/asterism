@@ -308,10 +308,11 @@ fn registry(home: &Path) -> Vec<Registered> {
         .collect()
 }
 
-/// A subagent of a transcript, by its files: `<transcript>/subagents/agent-<id>.meta.json` and `.jsonl`.
+/// A subagent of a transcript, by its files: `<transcript>/subagents/agent-<id>.meta.json` and `.jsonl`, or, when a
+/// workflow started it, `<transcript>/subagents/workflows/<run>/agent-<id>.jsonl`.
 #[derive(Default)]
 struct Subagent {
-    /// None while it has no meta file: it is not on the map then.
+    /// None while it has no meta file, and for a workflow's: it is not on the map then, only its tokens are.
     meta: Option<Meta>,
     transcript: Option<PathBuf>,
 }
@@ -501,6 +502,15 @@ impl Visualizer {
                     let meta = known.remove(&id).and_then(|a| a.meta).filter(same).or_else(|| Meta::parse(&a, &md));
                     agents.entry(id).or_default().meta = meta;
                 }
+            }
+            for a in entries(&f.join("subagents/workflows")).flat_map(|run| entries(&run).collect::<Vec<_>>()) {
+                // Not the journal.jsonl next to them, nor their meta files: they are not drawn.
+                let Some(id) = a.file_name().and_then(|n| n.to_str()?.strip_prefix("agent-")?.strip_suffix(".jsonl")) else { continue };
+                let Ok(md) = fs::metadata(&a) else { continue };
+                self.transcripts.look(&a, &md);
+                bytes += md.len();
+                agents.entry(id.to_string()).or_default().transcript = Some(a.clone());
+                all.push(a);
             }
             if !agents.is_empty() {
                 self.agents.insert(f, agents);
@@ -782,12 +792,12 @@ impl Visualizer {
                 }
                 let (project, archived, mut tok) = (n.project.clone(), n.archived, n.tok);
                 for (a, Subagent { meta, transcript }) in self.agents.get(&path.with_extension("")).into_iter().flatten() {
-                    let Some(meta) = meta else { continue };
                     let ast = transcript.as_ref().and_then(|t| files.get(t));
                     let atok = ast.map(|t| Tok::default().add(&t.tokens.total));
                     if let Some(t) = atok {
                         tok = Some(tok.unwrap_or_default().plus(t));
                     }
+                    let Some(meta) = meta else { continue };
                     let last = ms(meta.modified).max(ast.map_or(0, |t| t.modified));
                     let aid = format!("agent:{a}");
                     let running = now_ms.saturating_sub(last) < 90_000;
@@ -926,8 +936,9 @@ impl Visualizer {
             if st.tokens.total.n == 0 {
                 continue;
             }
-            // A subagent's tokens go to its session: <id>/subagents/agent-x.jsonl → <id>.jsonl.
-            let own = if st.agent { path.parent().and_then(Path::parent).map(|p| p.with_extension("jsonl")) } else { Some(path.clone()) };
+            // A subagent's tokens go to its session: <id>/subagents/…/agent-x.jsonl → <id>.jsonl.
+            let folder = || path.ancestors().find(|p| p.ends_with("subagents"))?.parent();
+            let own = if st.agent { folder().map(|p| p.with_extension("jsonl")) } else { Some(path.clone()) };
             let Some(own) = own else { continue };
             let uuid = own.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
             let id = self.cli_to_node.get(&uuid).cloned().unwrap_or_else(|| format!("cli:{uuid}"));
@@ -1386,6 +1397,35 @@ mod tests {
         fs::remove_dir_all(&home).ok();
     }
 
+    /// The subagents a workflow started are not on the map, and their tokens are their session's, there and in the usage.
+    #[test]
+    fn a_workflow_subagent_counts_for_its_session() {
+        let home = std::env::temp_dir().join(format!("asterism-workflow-test-{}", std::process::id()));
+        let dir = home.join(".claude/projects/-srv-api");
+        let run = dir.join("aaa/subagents/workflows/wf_1");
+        fs::create_dir_all(&run).unwrap();
+        let reply = |id: &str, out: u64| {
+            serde_json::json!({ "type": "assistant", "timestamp": "2026-11-08T10:01:00Z",
+                "message": { "id": id, "model": "claude-opus-5-5", "usage": { "output_tokens": out }, "content": [{ "type": "text", "text": "Done" }] } })
+            .to_string()
+                + "\n"
+        };
+        fs::write(dir.join("aaa.jsonl"), reply("msg_1", 100)).unwrap();
+        fs::write(run.join("agent-b1.jsonl"), reply("msg_2", 7)).unwrap();
+        fs::write(run.join("agent-b1.meta.json"), "{}").unwrap();
+        fs::write(run.join("journal.jsonl"), reply("msg_3", 1000)).unwrap();
+        let mut viz = Visualizer::default();
+        viz.build(&home, &[], &[], 1_800_000_000_000); // the first build reads the files
+        let g = viz.build(&home, &[], &[], 1_800_000_000_000);
+        let nodes: Vec<_> = g.nodes.iter().map(|n| (n.id.as_str(), n.tok.map(|t| t.o))).collect();
+        assert_eq!((nodes, g.edges.len()), (vec![("cli:aaa", Some(107))], 0));
+        let u = viz.usage_view();
+        let sessions: Vec<_> = u.sessions.iter().map(|s| (s.id.as_str(), s.days.values().map(|d| d[0]).sum::<f64>())).collect();
+        assert_eq!((sessions, u.total), (vec![("cli:aaa", 107.0)], 2));
+        assert_eq!(u.days.iter().filter(|d| d.agent).map(|d| d.t.o).sum::<u64>(), 7);
+        fs::remove_dir_all(&home).ok();
+    }
+
     /// A reading whose last transcript counts no reply is still said to be over: the usage sent says how far the
     /// reading is, whether or not a reply was counted since the one before.
     #[test]
@@ -1483,8 +1523,12 @@ mod tests {
         let mut second = Visualizer::restore(&cache);
         assert_eq!(second.transcripts.read_bytes(), bytes);
         assert_eq!(read(&mut second), (true, 100, bytes));
-        // What the file gains is read, once.
-        fs::write(&file, reply("msg_1", 100) + &reply("msg_2", 50)).unwrap();
+        // What the file gains is read, once, also when it was saved between two lines of a reply.
+        fs::write(&file, reply("msg_1", 100) + &reply("msg_2", 20)).unwrap();
+        assert_eq!(read(&mut second).1, 120);
+        assert!(second.save(&cache));
+        second = Visualizer::restore(&cache);
+        fs::write(&file, reply("msg_1", 100) + &reply("msg_2", 20) + &reply("msg_2", 50)).unwrap();
         assert_eq!(read(&mut second).1, 150);
 
         // A transcript that never counted a reply may vanish: it is forgotten and the rest is kept.
