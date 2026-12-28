@@ -13,7 +13,10 @@ back under the session that started it, and draws the sessions as a map: who sta
 
 ![The timeline: one row per session over the last 24 hours](docs/timeline.png)
 
-The screenshots come from demo mode: real sessions, with every title, project and message replaced by made-up ones.
+![The Usage tab: how much of its limits each account has used](docs/accounts.png)
+
+The screenshots come from demo mode: real sessions, with every title, project and message replaced by made-up ones. The
+accounts and the usage above them are made up too.
 
 **Status:** early. Works on macOS; Windows builds but is not tested yet.
 
@@ -100,6 +103,10 @@ It shows:
   open (the agent itself, its tool servers).
 - **Docker:** containers grouped by Compose project and local cluster, flagged when they have no CPU or memory
   limit, and attached to a session when its `docker` command names them or its folder holds their mounts.
+- **Accounts**, in the Usage tab, when [`cswap`](https://github.com/realiti4/claude-swap) is installed: one row per account
+  it switches between, with the share used of its 5-hour and 7-day limits and when each one resets. These limits are the
+  whole account's: they count what its sessions in the cloud and on other computers use. An account that is signed out,
+  or whose usage could not be read, says so.
 
 ## How it finds things
 
@@ -132,7 +139,10 @@ version that runs, after an update or when you open What's new. Once a day, the 
 [public price list](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) LiteLLM keeps on
 GitHub, to value your tokens. That request carries the app's name and version and nothing else, and the prices read are
 kept in `prices.json` next to the settings. `ASTERISM_NO_PRICES=1` turns it off: the prices last read stay in use, or
-the built-in ones. What Asterism read of your history (totals per
+the built-in ones. When `cswap` is installed, Asterism runs `cswap list --json` every five minutes to show its accounts'
+limits. It runs no other `cswap` command and reads no credential itself, but `cswap` may ask the provider for each
+account's usage, and renew a sign-in that expired to do so. `ASTERISM_NO_ACCOUNTS=1` turns it off.
+What Asterism read of your history (totals per
 day and model, each session's title and latest move, each worktree's repository) is kept in `history.json` next to its settings, so the next
 launch reads only what is new: delete it and the history is read again. Other machines you add
 are reached over SSH, and only what their agent reads comes back. It never reads process environments, masks anything in a command line that looks

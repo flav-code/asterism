@@ -194,6 +194,21 @@
       "all_time": "Depuis le début",
       "all_time_sub": "%{n} jetons en sortie"
     },
+    "accounts": {
+      "title": "Comptes",
+      "read": "cswap, lu à %{time}",
+      "read_failed_since": "dernière lecture : %{time}, les suivantes ont échoué",
+      "no_answer": "cswap est installé, mais sa liste de comptes n'a pas pu être lue.",
+      "active": "actif",
+      "five_hours": "5 heures",
+      "seven_days": "7 jours",
+      "resets": "remise à zéro %{time}",
+      "was_reset": "remis à zéro %{time}",
+      "signed_out": "Déconnecté",
+      "api_key": "Clé API : pas de limites",
+      "unavailable": "Consommation illisible",
+      "stale": "dernière lecture %{time}"
+    },
     "no_price": "pas encore de prix",
     "no_price_on": "%{models} : pas encore de prix · %{replies}",
     "not_priced": "Sans prix : %{models}.",

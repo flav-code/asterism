@@ -3,6 +3,7 @@
 //! keeps, with those of other machines over SSH); the window only ever reads their latest result.
 // Windows: a GUI app, or Windows opens an empty console next to the window (and closing it quits the app).
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod accounts;
 mod bubbles;
 mod dash;
 #[cfg(feature = "snapshot")]
@@ -89,6 +90,7 @@ fn main() {
         settings::move_old_data();
         cx.set_global(settings::Settings::load());
         prices::start();
+        accounts::start();
         menus::init(cx);
         settings::apply_language(cx);
         // Snapshot builds: MDB_MENUS=1 prints the menus set, to check them without a screen.
