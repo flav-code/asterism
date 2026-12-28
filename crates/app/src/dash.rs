@@ -7,7 +7,7 @@ use crate::seg::Seg;
 use crate::settings::{self, Settings};
 use crate::ui::*;
 use crate::ui::{blue, green}; // over gpui's colors of the same names
-use asterism_core::accounts::{Account, Status, Window as Limit};
+use asterism_core::accounts::{Account, Limit, Status, columns};
 use asterism_core::graph::{DayRow, UsageView};
 use asterism_core::i18n;
 use asterism_core::usage::Totals;
@@ -17,7 +17,7 @@ use gpui_kit::*;
 use rust_i18n::t;
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -802,40 +802,54 @@ fn value(main: String, sub: String) -> AnyElement {
         .into_any_element()
 }
 
-/// The accounts of `cswap`, one row each: its name, then what is used of its two limits.
-fn accounts_card(listed: &accounts::Listed) -> Div {
+/// The accounts of `cswap`, one row each: its name, then what is used of each limit it has.
+fn accounts_card(listed: &accounts::Listed, window: Pixels) -> Div {
     let side = match (listed.at, listed.failed) {
         (0, _) => String::new(),
         (at, false) => t!("dash.accounts.read", time = when(at)).into_owned(),
         (at, true) => t!("dash.accounts.read_failed_since", time = when(at)).into_owned(),
     };
+    let columns = columns(&listed.accounts);
+    // The limits have two thirds of the card, at least 200 points and a gap of 24 each: those that do not fit go to the
+    // next line, the same ones in every row.
+    let per_line = ((((f32::from(window) - 98.0) * 2.0 / 3.0 + 24.0) / 224.0) as usize).clamp(1, columns.len().max(1)) as u16;
     card(t!("dash.accounts.title").into_owned(), Some(small(side)))
-        .children(listed.accounts.iter().map(account_row))
+        .children(listed.accounts.iter().map(|a| account_row(a, &columns, per_line)))
         .when(listed.accounts.is_empty(), |c| {
             c.child(div().text_size(px(12.0)).text_color(amber()).child(t!("dash.accounts.no_answer").into_owned()))
         })
 }
 
-fn account_row(a: &Account) -> Div {
+/// `columns` are the limits of all the accounts: the place of one that this account does not have stays empty.
+fn account_row(a: &Account, columns: &BTreeSet<&Limit>, per_line: u16) -> Div {
     let now = now_ms();
     let status = match a.status {
         Status::Ok => None,
         Status::SignedOut => Some(t!("dash.accounts.signed_out")),
         Status::ApiKey => Some(t!("dash.accounts.api_key")),
+        Status::NoLimit => Some(t!("dash.accounts.no_limit")),
         Status::Unavailable => Some(t!("dash.accounts.unavailable")),
     };
     let stale = a.stale_since.map(|t| t!("dash.accounts.stale", time = when(t)));
     let note = status.into_iter().chain(stale).collect::<Vec<_>>().join(" · ");
-    // Nothing is wrong with an API key.
-    let note_color = if a.status == Status::ApiKey { faint() } else { amber() };
-    let limit = |name: Cow<str>, l: &Limit| {
+    // Nothing is wrong with an API key, nor with an account without limits.
+    let note_color = if matches!(a.status, Status::ApiKey | Status::NoLimit) { faint() } else { amber() };
+    let cell = |limit: &Limit| {
+        let Some(l) = a.window(limit) else { return div() };
+        let name = match limit {
+            Limit::FiveHours => t!("dash.accounts.five_hours"),
+            Limit::SevenDays => t!("dash.accounts.seven_days"),
+            Limit::Named(name) => name.into(),
+            Limit::Spend => t!("dash.accounts.spend"),
+            Limit::Refused => t!("dash.accounts.refused"),
+        };
         let name = div().text_color(muted()).child(name.into_owned()).into_any_element();
         let used = l.used(now);
         let reset = l.resets_at.map_or(String::new(), |t| {
             if t > now { t!("dash.accounts.resets", time = when(t)) } else { t!("dash.accounts.was_reset", time = when(t)) }.into_owned()
         });
         // No figure is not 0%: no bar either.
-        let row = match used {
+        match used {
             Some(pct) => {
                 let said = t!("number.percent", n = format!("{pct:.0}")).into_owned();
                 list_row(name, value(said, reset), (pct / 100.0).min(1.0), rgb(0x3987e5))
@@ -848,8 +862,7 @@ fn account_row(a: &Account) -> Div {
                 .text_size(px(12.0))
                 .child(div().flex_1().child(name))
                 .child(value("—".into(), reset)),
-        };
-        span(row.min_w_0(), 4.0)
+        }
     };
     div()
         .flex()
@@ -879,8 +892,10 @@ fn account_row(a: &Account) -> Div {
                 ),
             4.0,
         ))
-        .child(limit(t!("dash.accounts.five_hours"), &a.five_hours))
-        .child(limit(t!("dash.accounts.seven_days"), &a.seven_days))
+        .child(span(
+            div().grid().grid_cols(per_line).items_center().gap_x(px(24.0)).min_w_0().children(columns.iter().map(|limit| cell(limit))),
+            8.0,
+        ))
 }
 
 /// A heatmap cell's color at `level`: 0 is empty, 1 to 5 the steps; in between while it changes.
@@ -1422,7 +1437,7 @@ impl Render for DashView {
             .pb(px(32.0))
             .child(head)
             .child(tiles)
-            .children(accounts::current().map(|listed| row().child(span(accounts_card(&listed), 12.0))))
+            .children(accounts::current().map(|listed| row().child(span(accounts_card(&listed, window.viewport_size().width), 12.0))))
             .child(
                 row()
                     .child(span(card(chart_title.into_owned(), Some(legend.into_any_element())).child(bars), 8.0))

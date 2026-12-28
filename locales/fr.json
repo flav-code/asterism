@@ -202,10 +202,13 @@
       "active": "actif",
       "five_hours": "5 heures",
       "seven_days": "7 jours",
+      "spend": "Dépenses",
+      "refused": "Refus",
       "resets": "remise à zéro %{time}",
       "was_reset": "remis à zéro %{time}",
       "signed_out": "Déconnecté",
       "api_key": "Clé API : pas de limites",
+      "no_limit": "cswap ne lui donne aucune limite",
       "unavailable": "Consommation illisible",
       "stale": "dernière lecture %{time}"
     },
