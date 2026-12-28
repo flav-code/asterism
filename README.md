@@ -104,9 +104,10 @@ It shows:
 - **Docker:** containers grouped by Compose project and local cluster, flagged when they have no CPU or memory
   limit, and attached to a session when its `docker` command names them or its folder holds their mounts.
 - **Accounts**, in the Usage tab, when [`cswap`](https://github.com/realiti4/claude-swap) is installed: one row per account
-  it switches between, with the share used of its 5-hour and 7-day limits and when each one resets. These limits are the
-  whole account's: they count what its sessions in the cloud and on other computers use. An account that is signed out,
-  or whose usage could not be read, says so.
+  it switches between, with the limits `cswap` gives for it (5 hours, 7 days, a model's own, spend), the share used of each
+  and when it resets. A limit that an account does not have is not shown, and "—" is one whose figure is not known. These
+  limits are the whole account's: they count what its sessions in the cloud and on other computers use. An account that is
+  signed out, that has no limit to show or whose usage could not be read says so.
 
 ## How it finds things
 

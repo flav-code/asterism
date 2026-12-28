@@ -95,6 +95,115 @@
       },
       "usageFetchedAt": "2026-12-28T12:00:00Z",
       "usageAgeSeconds": 42.0
+    },
+    {
+      "number": 7,
+      "email": "grace@example.org",
+      "organizationName": "",
+      "organizationUuid": "",
+      "isOrganization": false,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": {
+        "sevenDay": {
+          "pct": 48.0,
+          "resetsAt": "2027-01-02T08:00:00+00:00",
+          "countdown": "4d 10h",
+          "clock": "Jan 2 03:00",
+          "expectedPct": 31.0,
+          "aheadOfPace": true,
+          "projectedExhaustionAt": "2026-12-30T20:20:00Z",
+          "willLastToReset": false
+        },
+        "spend": { "used": 20.0, "limit": 50.0, "pct": 40.0, "currency": "USD" },
+        "scoped": [
+          {
+            "pct": 12.0,
+            "resetsAt": "2027-01-02T08:00:00+00:00",
+            "countdown": "4d 10h",
+            "clock": "Jan 2 03:00",
+            "expectedPct": 31.0,
+            "aheadOfPace": false,
+            "projectedExhaustionAt": "2027-01-13T09:20:00Z",
+            "willLastToReset": true,
+            "name": "Fable"
+          }
+        ]
+      },
+      "usageFetchedAt": "2026-12-28T12:00:00Z",
+      "usageAgeSeconds": 42.0
+    },
+    {
+      "number": 8,
+      "email": "joan@example.com",
+      "organizationName": "",
+      "organizationUuid": "",
+      "isOrganization": false,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": {
+        "fiveHour": { "pct": null, "resetsAt": "2026-12-28T15:00:00+00:00", "countdown": "0m", "clock": "10:00" },
+        "sevenDay": {
+          "pct": 9.0,
+          "resetsAt": "2027-01-02T08:00:00+00:00",
+          "countdown": "4d 10h",
+          "clock": "Jan 2 03:00",
+          "expectedPct": 31.0,
+          "aheadOfPace": false,
+          "projectedExhaustionAt": "2027-01-19T09:46:40Z",
+          "willLastToReset": true
+        }
+      },
+      "usageFetchedAt": "2026-12-28T12:00:00Z",
+      "usageAgeSeconds": 42.0
+    },
+    {
+      "number": 9,
+      "email": "alan@example.com",
+      "organizationName": "",
+      "organizationUuid": "",
+      "isOrganization": false,
+      "active": false,
+      "usageStatus": "unavailable",
+      "usage": null
+    },
+    {
+      "number": 10,
+      "email": "team@example.com",
+      "organizationName": "",
+      "organizationUuid": "",
+      "isOrganization": false,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": {
+        "scoped": [
+          {
+            "pct": 71.0,
+            "resetsAt": "2027-01-02T08:00:00+00:00",
+            "countdown": "4d 10h",
+            "clock": "Jan 2 03:00",
+            "expectedPct": 31.0,
+            "aheadOfPace": true,
+            "projectedExhaustionAt": "2026-12-29T09:14:21Z",
+            "willLastToReset": false,
+            "name": "Fable"
+          }
+        ]
+      },
+      "usageFetchedAt": "2026-12-28T12:00:00Z",
+      "usageAgeSeconds": 42.0
+    },
+    {
+      "number": 11,
+      "email": "setup-token-11@token.local",
+      "organizationName": "",
+      "organizationUuid": "",
+      "isOrganization": false,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": { "source": "headers", "rejected": { "retryAfterS": 97200, "resetsAt": "2026-12-29T15:00:00+00:00" } },
+      "usageFetchedAt": "2026-12-28T12:00:00Z",
+      "usageAgeSeconds": 42.0
     }
   ]
 }

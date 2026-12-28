@@ -202,10 +202,13 @@
       "active": "active",
       "five_hours": "5 hours",
       "seven_days": "7 days",
+      "spend": "Spend",
+      "refused": "Refused",
       "resets": "resets %{time}",
       "was_reset": "was reset %{time}",
       "signed_out": "Signed out",
       "api_key": "API key: no limits",
+      "no_limit": "cswap gives no limits for it",
       "unavailable": "Usage could not be read",
       "stale": "last read %{time}"
     },
