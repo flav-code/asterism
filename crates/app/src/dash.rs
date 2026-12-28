@@ -313,7 +313,8 @@ fn compute(u: &UsageView, range: Range, metric: Metric) -> Dash {
     // A day's key comes before the keys of its hours: "today" takes all of them.
     let start_key = if range == Range::Last24h { hours[0].0.clone() } else { day_key(start) };
     let days: Vec<_> = if hourly { &u.hours } else { &u.days }.iter().filter(|d| d.d >= start_key).collect();
-    let sum = |f: &dyn Fn(&&DayRow) -> f64| days.iter().map(f).sum::<f64>();
+    // Not `sum`: that of no f64 is -0.0, which a tile shows as "-0".
+    let sum = |f: &dyn Fn(&&DayRow) -> f64| days.iter().map(f).fold(0.0, |a, b| a + b);
     let tot_usd = sum(&|d| d.t.usd);
     let (i, o, cr, cw) = (sum(&|d| d.t.i as f64), sum(&|d| d.t.o as f64), sum(&|d| d.t.cr as f64), sum(&|d| d.t.cw as f64));
     let all = i + o + cr + cw;
@@ -1584,6 +1585,14 @@ mod tests {
         assert_eq!((d.tot_usd, d.cols.iter().map(|c| c.fams.iter().sum::<f64>()).sum::<f64>()), (3.0, 3.0));
         assert_eq!(d.sessions.iter().map(|s| s.usd).collect::<Vec<_>>(), [2.0]);
         assert_eq!(d.models.iter().map(|m| m.usd).collect::<Vec<_>>(), [3.0]);
+    }
+
+    #[test]
+    fn a_range_with_no_usage_has_plain_zeros() {
+        let d = compute(&UsageView::default(), Range::Today, Metric::Usd);
+        let tiles = [d.tot_usd, d.all_tokens, d.tot_o, d.cache_rate, d.replies, d.agent_share, d.saved, d.cache_read];
+        // `{}` writes -0.0 as "-0". Not `usd` or `short`: they read text, and `formats` switches the language.
+        assert_eq!(tiles.map(|x| x.to_string()), ["0"; 8]);
     }
 
     #[test]
