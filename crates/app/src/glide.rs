@@ -250,23 +250,6 @@ pub fn trace(what: &str, value: f32) {
     let _ = (what, value);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::ease;
-
-    #[test]
-    fn same_path_at_any_frame_rate() {
-        let (mut a, mut b) = (0.0, 0.0);
-        for _ in 0..12 {
-            a = ease(a, 100.0, 1.0 / 60.0);
-        }
-        for _ in 0..24 {
-            b = ease(b, 100.0, 1.0 / 120.0);
-        }
-        assert!((a - b).abs() < 0.01 && a > 90.0 && a < 100.0, "{a} {b}");
-    }
-}
-
 /// Opacities that fade to where they should be instead of switching: titles appearing on hover, the rest of the map
 /// dimming around a focus. Each frame asks for every value it draws; values nobody asked for are dropped.
 #[derive(Default)]
@@ -317,4 +300,21 @@ pub fn again<V: 'static>(window: &Window, cx: &mut Context<V>) {
     window.on_next_frame(move |_, cx| {
         view.update(cx, |_, cx| cx.notify()).ok();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ease;
+
+    #[test]
+    fn same_path_at_any_frame_rate() {
+        let (mut a, mut b) = (0.0, 0.0);
+        for _ in 0..12 {
+            a = ease(a, 100.0, 1.0 / 60.0);
+        }
+        for _ in 0..24 {
+            b = ease(b, 100.0, 1.0 / 120.0);
+        }
+        assert!((a - b).abs() < 0.01 && a > 90.0 && a < 100.0, "{a} {b}");
+    }
 }
