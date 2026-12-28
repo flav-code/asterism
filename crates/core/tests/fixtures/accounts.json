@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "activeAccountNumber": 2,
+  "accounts": [
+    {
+      "number": 1,
+      "email": "ada@example.com",
+      "organizationName": "",
+      "organizationUuid": "",
+      "isOrganization": false,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": {
+        "fiveHour": { "pct": 12.0, "resetsAt": "2026-12-28T17:20:00.482913+00:00", "countdown": "8m", "clock": "12:20" },
+        "sevenDay": {
+          "pct": 64.0,
+          "resetsAt": "2027-01-02T08:00:00.482930+00:00",
+          "countdown": "4d 14h",
+          "clock": "Jan 2 03:00",
+          "expectedPct": 31.0,
+          "aheadOfPace": true,
+          "projectedExhaustionAt": "2026-12-29T17:14:59Z",
+          "willLastToReset": false
+        }
+      },
+      "usageFetchedAt": "2026-12-28T12:00:00Z",
+      "usageAgeSeconds": 42.0
+    },
+    {
+      "number": 2,
+      "email": "ada@example.com",
+      "organizationName": "Example Labs",
+      "organizationUuid": "00000000-0000-4000-8000-000000000001",
+      "isOrganization": true,
+      "active": true,
+      "usageStatus": "ok",
+      "usage": {
+        "fiveHour": { "pct": 87.5, "resetsAt": "2026-12-28T17:20:00.482913+00:00", "countdown": "8m", "clock": "12:20" },
+        "sevenDay": { "pct": 31.0, "resetsAt": "2027-01-02T08:00:00.482930+00:00", "countdown": "4d 14h", "clock": "Jan 2 03:00" },
+        "scoped": [{ "pct": 20.0, "resetsAt": "2027-01-02T08:00:00.482930+00:00", "name": "Fable" }]
+      },
+      "alias": "work",
+      "usageFetchedAt": "2026-12-28T12:00:00Z",
+      "usageAgeSeconds": 42.0
+    },
+    {
+      "number": 3,
+      "email": "grace@example.com",
+      "organizationName": "",
+      "organizationUuid": "",
+      "isOrganization": false,
+      "active": false,
+      "usageStatus": "relogin_required",
+      "usage": null
+    },
+    {
+      "number": 4,
+      "email": "api-key-4@token.local",
+      "organizationName": "",
+      "organizationUuid": "",
+      "isOrganization": false,
+      "active": false,
+      "usageStatus": "api_key",
+      "usage": null
+    },
+    {
+      "number": 5,
+      "email": "linus@example.com",
+      "organizationName": "",
+      "organizationUuid": "",
+      "isOrganization": false,
+      "active": false,
+      "usageStatus": "unavailable",
+      "usage": null,
+      "lastGoodUsage": {
+        "fiveHour": { "pct": 5.0, "resetsAt": "2026-12-28T10:00:00+00:00", "countdown": "0m", "clock": "05:00" },
+        "sevenDay": { "pct": 22.0, "resetsAt": "2027-01-02T08:00:00.482930+00:00", "countdown": "4d 14h", "clock": "Jan 2 03:00" }
+      },
+      "lastGoodFetchedAt": "2026-12-28T09:00:00Z",
+      "lastGoodAgeSeconds": 10842.0,
+      "usageError": "http-429",
+      "usageRetryAt": "2026-12-28T12:13:20Z"
+    },
+    {
+      "number": 6,
+      "email": "mary@example.com",
+      "organizationName": "",
+      "organizationUuid": "",
+      "isOrganization": false,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": {
+        "fiveHour": { "pct": 0.0 },
+        "sevenDay": { "pct": null, "resetsAt": "2027-01-02T08:00:00.482930+00:00", "countdown": "4d 14h", "clock": "Jan 2 03:00" }
+      },
+      "usageFetchedAt": "2026-12-28T12:00:00Z",
+      "usageAgeSeconds": 42.0
+    }
+  ]
+}

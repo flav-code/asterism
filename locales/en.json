@@ -194,6 +194,21 @@
       "all_time": "All time",
       "all_time_sub": "%{n} output tokens"
     },
+    "accounts": {
+      "title": "Accounts",
+      "read": "cswap, read at %{time}",
+      "read_failed_since": "last read %{time}, later reads failed",
+      "no_answer": "cswap is installed, but its list of accounts could not be read.",
+      "active": "active",
+      "five_hours": "5 hours",
+      "seven_days": "7 days",
+      "resets": "resets %{time}",
+      "was_reset": "was reset %{time}",
+      "signed_out": "Signed out",
+      "api_key": "API key: no limits",
+      "unavailable": "Usage could not be read",
+      "stale": "last read %{time}"
+    },
     "no_price": "no price yet",
     "no_price_on": "%{models}: no price yet · %{replies}",
     "not_priced": "Not priced: %{models}.",

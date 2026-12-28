@@ -1,5 +1,6 @@
 //! What each AI coding agent session runs on this machine, and what it costs in RAM and CPU.
 //! Read-only: it lists processes, reads Claude Code's session files and asks the Docker engine; it changes nothing.
+pub mod accounts;
 pub mod attribute;
 pub mod desktop;
 pub mod docker;

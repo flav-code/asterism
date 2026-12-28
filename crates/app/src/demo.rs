@@ -1,6 +1,7 @@
 //! Demo mode (snapshot builds, `MDB_DEMO=1`): the real map, with every name made up. Session titles, projects,
 //! branches, folders, messages and commands are replaced by invented ones (the same session always gets the same),
 //! so screenshots show the shape of real work without saying what it is.
+use asterism_core::accounts::{Account, Status, Window};
 use asterism_core::graph::{Graph, NodeKind};
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -56,6 +57,26 @@ fn pick<'a>(list: &'a [&'a str], key: &str) -> &'a str {
 
 pub fn on() -> bool {
     std::env::var("MDB_DEMO").is_ok()
+}
+
+/// Made-up accounts of `cswap`: one in use, one with room left, one signed out.
+pub fn accounts() -> Vec<Account> {
+    let now = crate::ui::now_ms();
+    let window = |pct: f64, minutes: u64| Window { pct: Some(pct), resets_at: Some(now + minutes * 60_000) };
+    let account = |number, name: &str, five_hours, seven_days| Account {
+        number,
+        name: name.into(),
+        active: number == 1,
+        status: Status::Ok,
+        five_hours,
+        seven_days,
+        stale_since: None,
+    };
+    vec![
+        account(1, "work (ada@example.com)", window(62.0, 95), window(41.0, 4 * 1440)),
+        account(2, "grace@example.com", window(8.0, 260), window(77.0, 2 * 1440 + 300)),
+        Account { status: Status::SignedOut, ..account(3, "linus@example.com", Window::default(), Window::default()) },
+    ]
 }
 
 /// The same graph with every name made up.

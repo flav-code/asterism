@@ -1,10 +1,13 @@
 //! The Usage tab: what the tokens of every session would cost on the API, per day or hour, the last two hours,
 //! when you work, by model, the top sessions and tools, and records. Read from `UsageView`; nothing is sent anywhere.
+//! With `cswap`, the limits of each of its accounts too (see `accounts`).
+use crate::accounts;
 use crate::glide::Glide;
 use crate::seg::Seg;
 use crate::settings::{self, Settings};
-use crate::ui::blue; // over gpui's color of the same name
 use crate::ui::*;
+use crate::ui::{blue, green}; // over gpui's colors of the same names
+use asterism_core::accounts::{Account, Status, Window as Limit};
 use asterism_core::graph::{DayRow, UsageView};
 use asterism_core::i18n;
 use asterism_core::usage::Totals;
@@ -798,6 +801,87 @@ fn value(main: String, sub: String) -> AnyElement {
         .into_any_element()
 }
 
+/// The accounts of `cswap`, one row each: its name, then what is used of its two limits.
+fn accounts_card(listed: &accounts::Listed) -> Div {
+    let side = match (listed.at, listed.failed) {
+        (0, _) => String::new(),
+        (at, false) => t!("dash.accounts.read", time = when(at)).into_owned(),
+        (at, true) => t!("dash.accounts.read_failed_since", time = when(at)).into_owned(),
+    };
+    card(t!("dash.accounts.title").into_owned(), Some(small(side)))
+        .children(listed.accounts.iter().map(account_row))
+        .when(listed.accounts.is_empty(), |c| {
+            c.child(div().text_size(px(12.0)).text_color(amber()).child(t!("dash.accounts.no_answer").into_owned()))
+        })
+}
+
+fn account_row(a: &Account) -> Div {
+    let now = now_ms();
+    let status = match a.status {
+        Status::Ok => None,
+        Status::SignedOut => Some(t!("dash.accounts.signed_out")),
+        Status::ApiKey => Some(t!("dash.accounts.api_key")),
+        Status::Unavailable => Some(t!("dash.accounts.unavailable")),
+    };
+    let stale = a.stale_since.map(|t| t!("dash.accounts.stale", time = when(t)));
+    let note = status.into_iter().chain(stale).collect::<Vec<_>>().join(" · ");
+    // Nothing is wrong with an API key.
+    let note_color = if a.status == Status::ApiKey { faint() } else { amber() };
+    let limit = |name: Cow<str>, l: &Limit| {
+        let name = div().text_color(muted()).child(name.into_owned()).into_any_element();
+        let used = l.used(now);
+        let reset = l.resets_at.map_or(String::new(), |t| {
+            if t > now { t!("dash.accounts.resets", time = when(t)) } else { t!("dash.accounts.was_reset", time = when(t)) }.into_owned()
+        });
+        // No figure is not 0%: no bar either.
+        let row = match used {
+            Some(pct) => {
+                let said = t!("number.percent", n = format!("{pct:.0}")).into_owned();
+                list_row(name, value(said, reset), (pct / 100.0).min(1.0), rgb(0x3987e5))
+            }
+            None => div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .py(px(8.0))
+                .text_size(px(12.0))
+                .child(div().flex_1().child(name))
+                .child(value("—".into(), reset)),
+        };
+        span(row.min_w_0(), 4.0)
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(24.0))
+        .child(span(
+            div()
+                .flex()
+                .gap(px(8.0))
+                .min_w_0()
+                .py(px(6.0))
+                .text_size(px(12.0))
+                .child(div().flex_none().font_family(MONO).text_color(faint()).child(a.number.to_string()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(div().min_w_0().truncate().child(a.name.clone()))
+                                .when(a.active, |d| d.child(chip(t!("dash.accounts.active").into_owned(), green()).bg(panel()))),
+                        )
+                        .when(!note.is_empty(), |d| d.child(div().mt(px(2.0)).text_size(px(11.0)).text_color(note_color).child(note))),
+                ),
+            4.0,
+        ))
+        .child(limit(t!("dash.accounts.five_hours"), &a.five_hours))
+        .child(limit(t!("dash.accounts.seven_days"), &a.seven_days))
+}
+
 /// A heatmap cell's color at `level`: 0 is empty, 1 to 5 the steps; in between while it changes.
 fn heat_color(level: f32) -> Rgba {
     let steps = [0x161722, HEAT[0], HEAT[1], HEAT[2], HEAT[3], HEAT[4]];
@@ -1337,6 +1421,7 @@ impl Render for DashView {
             .pb(px(32.0))
             .child(head)
             .child(tiles)
+            .children(accounts::current().map(|listed| row().child(span(accounts_card(&listed), 12.0))))
             .child(
                 row()
                     .child(span(card(chart_title.into_owned(), Some(legend.into_any_element())).child(bars), 8.0))
