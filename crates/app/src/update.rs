@@ -1,8 +1,8 @@
 //! Updates: a thread asks GitHub for the latest release now and then; when it is newer, it downloads the installer
-//! for this machine in the background and checks its SHA-256 against the one GitHub publishes. The bar then shows a
-//! green arrow; a click checks the file again, downloads it again if need be, installs it and starts the app again. Only
-//! an installed app updates (an `.app` bundle on macOS, the install folder on Windows), never one run from a source
-//! checkout.
+//! for this machine in the background and checks its SHA-256 against the one GitHub publishes; on macOS it also unpacks
+//! the app from its disk image. The bar then shows a green arrow; a click checks what waits, makes it again if need be,
+//! puts it in place and starts the app again. Only an installed app updates (an `.app` bundle on macOS, the install
+//! folder on Windows), never one run from a source checkout.
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -36,6 +36,15 @@ pub enum State {
         sha256: String,
     },
 }
+
+/// How a downloaded file becomes an app that is ready to swap in, and how that app is checked at the click. The tests
+/// have their own.
+struct Tools {
+    unpack: fn(&Path) -> Result<(), String>,
+    whole: fn(&Path) -> bool,
+}
+
+const TOOLS: Tools = Tools { unpack, whole };
 
 /// What a release brings: when it came out and the lines under its "What's new".
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -239,7 +248,7 @@ fn check_once(tx: &watch::Sender<State>) -> Result<(), String> {
         State::Ready { version, .. } => version.clone(),
         _ => env!("CARGO_PKG_VERSION").to_string(),
     };
-    check(tx, &latest(), &folder(), &than).map(drop)
+    check(tx, &latest(), &folder(), &than, &TOOLS).map(drop)
 }
 
 /// The address that describes the latest release.
@@ -247,9 +256,9 @@ fn latest() -> String {
     std::env::var("ASTERISM_UPDATE_URL").unwrap_or_else(|_| format!("https://api.github.com/repos/{REPO}/releases/latest"))
 }
 
-/// Downloads the latest release into `dir` when it is newer than `than`: its file then waits for the click. When that
-/// fails, what was ready before still is.
-fn check(tx: &watch::Sender<State>, latest: &str, dir: &Path, than: &str) -> Result<Option<PathBuf>, String> {
+/// Downloads the latest release into `dir` when it is newer than `than`, and unpacks it: it then waits for the click.
+/// When the download fails, what was ready before still is.
+fn check(tx: &watch::Sender<State>, latest: &str, dir: &Path, than: &str, tools: &Tools) -> Result<Option<PathBuf>, String> {
     let Some(suffix) = asset_suffix() else { return Ok(None) };
     let release = release_json(latest)?;
     let tag = release["tag_name"].as_str().unwrap_or_default();
@@ -273,9 +282,14 @@ fn check(tx: &watch::Sender<State>, latest: &str, dir: &Path, than: &str) -> Res
             return Err(e);
         }
     };
+    // It is offered all the same: the click tries again, and says why when it fails too.
+    if let Err(e) = (tools.unpack)(&file) {
+        eprintln!("update {version}: not unpacked yet: {e}");
+    }
     if let State::Ready { file: old, .. } = before
         && old != file
     {
+        std::fs::remove_dir_all(work_of(&old)).ok();
         std::fs::remove_file(old).ok();
     }
     tx.send_replace(State::Ready { version, file: file.clone(), sha256 });
@@ -322,22 +336,36 @@ pub fn install() -> Result<(), String> {
     let at = installed_at().ok_or("not an installed app")?;
     let tx = STATE.get().ok_or("no update is ready")?;
     let _one = CHECKING.blocking_lock();
-    let file = intact(tx, &latest(), &folder())?;
-    apply(&file, &at).inspect_err(|_| {
+    let file = ready(tx, &latest(), &folder(), &TOOLS)?;
+    apply(&file, &at).inspect_err(|_| drop(std::fs::remove_file(&file)))
+}
+
+/// The update that waits, with its app unpacked. When that app is gone or changed, it is unpacked again from the file.
+fn ready(tx: &watch::Sender<State>, latest: &str, dir: &Path, tools: &Tools) -> Result<PathBuf, String> {
+    let waiting = tx.borrow().clone();
+    if let State::Ready { file, .. } = waiting
+        && (tools.whole)(&unpacked(&file))
+    {
+        return Ok(file);
+    }
+    let file = intact(tx, latest, dir, tools)?;
+    // One that was just downloaded again is unpacked already.
+    if !(tools.whole)(&unpacked(&file)) {
         // It would fail the same way again: the next click starts from a fresh download.
-        std::fs::remove_file(&file).ok();
-    })
+        (tools.unpack)(&file).inspect_err(|_| drop(std::fs::remove_file(&file)))?;
+    }
+    Ok(file)
 }
 
 /// The file that waits for its click, downloaded again when it is gone or is no longer the release's.
-fn intact(tx: &watch::Sender<State>, latest: &str, dir: &Path) -> Result<PathBuf, String> {
+fn intact(tx: &watch::Sender<State>, latest: &str, dir: &Path, tools: &Tools) -> Result<PathBuf, String> {
     let waiting = tx.borrow().clone();
     if let State::Ready { file, sha256, .. } = waiting
         && sha256_of(&file).is_ok_and(|sum| sum == sha256)
     {
         return Ok(file);
     }
-    check(tx, latest, dir, env!("CARGO_PKG_VERSION"))?.ok_or_else(|| "the release is no longer there".to_string())
+    check(tx, latest, dir, env!("CARGO_PKG_VERSION"), tools)?.ok_or_else(|| "the release is no longer there".to_string())
 }
 
 /// Runs a command to its end; when it fails, the error is what it printed about it.
@@ -355,35 +383,70 @@ fn reason(stderr: &str) -> String {
     stderr.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains(": WARNING: ")).collect::<Vec<_>>().join("\n")
 }
 
-/// Installs `file` over the copy that is `at`, and starts the new version once this app has quit.
-fn apply(file: &Path, at: &Path) -> Result<(), String> {
-    if cfg!(target_os = "macos") {
-        // Copy the new bundle out of the disk image, then a small script waits for this app to quit, swaps the
-        // bundles and opens the new one.
-        let work = file.with_extension("work");
-        std::fs::remove_dir_all(&work).ok();
-        let mount = work.join("mnt");
-        std::fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
-        let m = mount.to_string_lossy().to_string();
-        run("hdiutil", &["attach", "-nobrowse", "-readonly", "-mountpoint", &m, &file.to_string_lossy()])?;
-        let new = work.join("Asterism.app");
-        let copied = run("ditto", &[&format!("{m}/Asterism.app"), &new.to_string_lossy()]);
-        // Forced: an image that stays mounted there would make the next click fail.
-        run("hdiutil", &["detach", &m, "-force", "-quiet"]).ok();
-        copied?;
-        let script = format!(
-            "while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; rm -rf \"{old}\" && mv \"{new}\" \"{old}\" && open \"{old}\"; rm -rf \"{work}\"",
-            pid = std::process::id(),
-            old = at.display(),
-            new = new.display(),
-            work = work.display(),
-        );
-        Command::new("/bin/sh").args(["-c", &script]).spawn().map_err(|e| e.to_string())?;
-    } else {
-        // The installer waits a moment, installs over this copy silently, then starts Asterism.
-        Command::new(file).arg("/S").spawn().map_err(|e| e.to_string())?;
+/// Where `file`, a disk image, is unpacked: next to it.
+fn work_of(file: &Path) -> PathBuf {
+    file.with_extension("work")
+}
+
+fn unpacked(file: &Path) -> PathBuf {
+    work_of(file).join("Asterism.app")
+}
+
+/// Copies the new app out of the disk image `file`. Windows has nothing to unpack: its installer does it all.
+fn unpack(file: &Path) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Ok(());
     }
-    Ok(())
+    let work = work_of(file);
+    std::fs::remove_dir_all(&work).ok();
+    let mount = work.join("mnt");
+    std::fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
+    let m = mount.to_string_lossy().to_string();
+    run("hdiutil", &["attach", "-nobrowse", "-readonly", "-mountpoint", &m, &file.to_string_lossy()])?;
+    let copied = run("ditto", &[&format!("{m}/Asterism.app"), &unpacked(file).to_string_lossy()]);
+    // Forced: an image that stays mounted there would make the next try fail.
+    run("hdiutil", &["detach", &m, "-force", "-quiet"]).ok();
+    copied
+}
+
+/// Whether nothing of an unpacked app is missing or changed: its signature covers each of its files.
+fn whole(app: &Path) -> bool {
+    cfg!(target_os = "macos") && run("codesign", &["--verify", "--deep", "--strict", &app.to_string_lossy()]).is_ok()
+}
+
+/// Waits for this app to quit, swaps the bundles and opens the new one. The old bundle goes only once the new one has
+/// opened; when something fails before that, it is put back and opened. `-n`: macOS can still count the app that just
+/// quit as running, and another Asterism may be: a plain `open` would only bring that one to the front.
+const SWAP: &str = r#"
+pid=$1 old=$2 new=$3 work=$4 aside="${2%.app}.old.app"
+while kill -0 "$pid" 2>/dev/null; do sleep 0.02; done
+if rm -rf "$aside" && mv "$old" "$aside"; then
+    mv "$new" "$old" && open -n "$old" && { rm -rf "$aside" "$work"; exit; }
+    rm -rf "$old"
+    mv "$aside" "$old"
+fi
+open -n "$old"
+rm -rf "$work"
+"#;
+
+/// The command that swaps the app unpacked from `file` with the bundle `at`, once the process `pid` has quit.
+fn swap(pid: u32, file: &Path, at: &Path) -> Command {
+    let mut sh = Command::new("/bin/sh");
+    sh.args(["-c", SWAP, "swap", &pid.to_string()]).args([at, &unpacked(file), &work_of(file)]);
+    sh
+}
+
+/// Puts the update `file` in place of the copy that is `at`, and starts the new version once this app has quit.
+fn apply(file: &Path, at: &Path) -> Result<(), String> {
+    let mut start = if cfg!(target_os = "macos") {
+        swap(std::process::id(), file, at)
+    } else {
+        // The installer waits for this app to quit, installs over this copy silently, then starts Asterism.
+        let mut setup = Command::new(file);
+        setup.arg("/S");
+        setup
+    };
+    start.spawn().map(drop).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -445,20 +508,72 @@ mod tests {
         at
     }
 
+    /// Stands for macOS's tools: the app is a file with the text of its disk image, whole while it says "the installer".
+    const FAKE: Tools = Tools {
+        unpack: |file| {
+            std::fs::create_dir_all(work_of(file)).map_err(|e| e.to_string())?;
+            std::fs::copy(file, unpacked(file)).map(drop).map_err(|e| e.to_string())
+        },
+        whole: |app| std::fs::read_to_string(app).is_ok_and(|text| text == "the installer"),
+    };
+
+    #[test]
+    fn an_app_that_is_unpacked_is_used_without_its_disk_image() {
+        let (dir, tx) = (scratch("unpacked"), watch::channel(State::Idle).0);
+        let file = check(&tx, &release("99.0.0", "the installer", "the installer"), &dir, "0.1.0", &FAKE).unwrap().unwrap();
+        assert!((FAKE.whole)(&unpacked(&file)), "unpacked before the click");
+        std::fs::remove_file(&file).unwrap();
+        // Nothing answers at this address, and there is nothing to unpack from.
+        assert_eq!(ready(&tx, "http://127.0.0.1:1", &dir, &FAKE), Ok(file));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_app_that_is_gone_or_changed_is_unpacked_again() {
+        let (dir, tx) = (scratch("again"), watch::channel(State::Idle).0);
+        let url = release("99.0.0", "the installer", "the installer");
+        let file = check(&tx, &url, &dir, "0.1.0", &FAKE).unwrap().unwrap();
+
+        std::fs::remove_dir_all(work_of(&file)).unwrap();
+        assert_eq!(ready(&tx, "http://127.0.0.1:1", &dir, &FAKE), Ok(file.clone()));
+        assert!((FAKE.whole)(&unpacked(&file)));
+
+        std::fs::write(unpacked(&file), "the instal").unwrap();
+        assert_eq!(ready(&tx, "http://127.0.0.1:1", &dir, &FAKE), Ok(file.clone()));
+        assert!((FAKE.whole)(&unpacked(&file)));
+
+        // The disk image is gone too: it is downloaded again.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(ready(&tx, &url, &dir, &FAKE), Ok(file.clone()));
+        assert!((FAKE.whole)(&unpacked(&file)));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_update_that_can_not_be_unpacked_is_offered_and_the_click_says_why() {
+        let (dir, tx) = (scratch("broken"), watch::channel(State::Idle).0);
+        let broken = Tools { unpack: |_| Err("no room left".into()), ..FAKE };
+        let file = check(&tx, &release("99.0.0", "the installer", "the installer"), &dir, "0.1.0", &broken).unwrap().unwrap();
+        assert!(matches!(&*tx.borrow(), State::Ready { .. }));
+        assert_eq!(ready(&tx, "http://127.0.0.1:1", &dir, &broken), Err("no room left".into()));
+        assert!(!file.exists(), "the next click downloads it again");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn an_update_that_is_gone_or_changed_is_downloaded_again() {
         let (dir, tx) = (scratch("intact"), watch::channel(State::Idle).0);
         let url = release("99.0.0", "the installer", "the installer");
-        let file = check(&tx, &url, &dir, "0.1.0").unwrap().expect("a newer release");
+        let file = check(&tx, &url, &dir, "0.1.0", &FAKE).unwrap().expect("a newer release");
         // Nothing answers at this address: a file that is as it should be is not asked again.
-        assert_eq!(intact(&tx, "http://127.0.0.1:1", &dir), Ok(file.clone()));
+        assert_eq!(intact(&tx, "http://127.0.0.1:1", &dir, &FAKE), Ok(file.clone()));
 
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(intact(&tx, &url, &dir), Ok(file.clone()));
+        assert_eq!(intact(&tx, &url, &dir, &FAKE), Ok(file.clone()));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "the installer");
 
         std::fs::write(&file, "the instal").unwrap();
-        assert_eq!(intact(&tx, &url, &dir), Ok(file.clone()));
+        assert_eq!(intact(&tx, &url, &dir, &FAKE), Ok(file.clone()));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "the installer");
         std::fs::remove_dir_all(dir).ok();
     }
@@ -466,17 +581,18 @@ mod tests {
     #[test]
     fn a_newer_release_takes_the_place_of_the_one_that_waits() {
         let (dir, tx) = (scratch("newer"), watch::channel(State::Idle).0);
-        let old = check(&tx, &release("98.0.0", "old", "old"), &dir, "0.1.0").unwrap().unwrap();
+        let old = check(&tx, &release("98.0.0", "old", "old"), &dir, "0.1.0", &FAKE).unwrap().unwrap();
         let waiting = tx.borrow().clone();
 
         // One that can't be had leaves the first as it was.
-        assert!(check(&tx, &release("99.0.0", "new", "not that"), &dir, "98.0.0").is_err());
+        assert!(check(&tx, &release("99.0.0", "new", "not that"), &dir, "98.0.0", &FAKE).is_err());
         assert_eq!(*tx.borrow(), waiting);
-        assert!(old.is_file());
+        assert!(old.is_file() && unpacked(&old).is_file());
 
-        let new = check(&tx, &release("99.0.0", "new", "new"), &dir, "98.0.0").unwrap().unwrap();
+        let new = check(&tx, &release("99.0.0", "new", "new"), &dir, "98.0.0", &FAKE).unwrap().unwrap();
         assert!(matches!(&*tx.borrow(), State::Ready { version, file, .. } if version == "99.0.0" && *file == new));
-        assert!(new.is_file() && !old.exists());
+        assert!(new.is_file() && unpacked(&new).is_file());
+        assert!(!old.exists() && !work_of(&old).exists());
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -485,12 +601,18 @@ mod tests {
         let downloads = scratch("left");
         let (running, quit) = (downloads.join("1"), downloads.join("2"));
         let lock = hold(&running).unwrap();
+        // A command that another test starts shares the lock for an instant, until it runs: a lock let go can look held.
+        let removed = |dir: &Path| {
+            (0..100).any(|_| {
+                remove_left(&downloads);
+                std::thread::sleep(Duration::from_millis(10));
+                !dir.exists()
+            })
+        };
         drop(hold(&quit).unwrap());
-        remove_left(&downloads);
-        assert!(running.exists() && !quit.exists());
+        assert!(removed(&quit) && running.exists());
         drop(lock);
-        remove_left(&downloads);
-        assert!(!running.exists());
+        assert!(removed(&running));
         std::fs::remove_dir_all(downloads).ok();
     }
 
@@ -502,5 +624,78 @@ mod tests {
         assert_eq!(run(env!("CARGO"), &["--version"]), Ok(()));
         let hdiutil = "hdiutil: WARNING: 'hdiutil attach' is deprecated.\nhdiutil: attach failed - image not recognized\n";
         assert_eq!(reason(hdiutil), "hdiutil: attach failed - image not recognized");
+    }
+
+    /// Runs the swap of "old" for "new", with `open` replaced by the shell `script`, after `prepare`. Gives what the
+    /// place of the bundle holds then, and the texts of the bundles that were opened.
+    #[cfg(target_os = "macos")]
+    fn swapped(test: &str, script: &str, prepare: impl Fn(&Path, &Path)) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch(test);
+        // Quoted as it must be: a space, a quote and a dollar in the path.
+        let (apps, file, bin) = (dir.join("My \"$apps"), dir.join("Asterism.dmg"), dir.join("bin"));
+        let at = apps.join("Asterism.app");
+        for (bundle, text) in [(&at, "old"), (&unpacked(&file), "new")] {
+            std::fs::create_dir_all(bundle).unwrap();
+            std::fs::write(bundle.join("text"), text).unwrap();
+        }
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = dir.join("opened");
+        let open = bin.join("open");
+        std::fs::write(&open, format!("#!/bin/sh\ncat \"$2/text\" >> '{}'\n{script}\n", log.display())).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prepare(&apps, &file);
+
+        let mut quit = Command::new("true").spawn().unwrap();
+        quit.wait().unwrap();
+        swap(quit.id(), &file, &at).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).status().unwrap();
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&apps).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["Asterism.app"], "nothing else stays there");
+        assert!(!work_of(&file).exists());
+        let texts = (std::fs::read_to_string(at.join("text")).unwrap(), std::fs::read_to_string(log).unwrap());
+        std::fs::remove_dir_all(dir).ok();
+        texts
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_swap_never_leaves_without_the_app() {
+        use std::os::unix::fs::PermissionsExt;
+        let texts = |place: &str, opened: &str| (place.to_string(), opened.to_string());
+        // The old one is still there when the new one opens.
+        let there = r#"test "$(cat "${2%.app}.old.app/text")" = old"#;
+        assert_eq!(swapped("swap", there, |_, _| ()), texts("new", "new"));
+        // Left by a swap that was cut short: the old one must not be moved into it.
+        let left = |apps: &Path, _: &Path| std::fs::create_dir_all(apps.join("Asterism.old.app/Contents")).unwrap();
+        assert_eq!(swapped("swap-left", there, left), texts("new", "new"));
+
+        let locked = |apps: &Path, _: &Path| std::fs::set_permissions(apps, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(swapped("swap-locked", "", locked), texts("old", "old"));
+        let gone = |_: &Path, file: &Path| std::fs::remove_dir_all(unpacked(file)).unwrap();
+        assert_eq!(swapped("swap-gone", "", gone), texts("old", "old"));
+        // The new one does not open.
+        assert_eq!(swapped("swap-refused", r#"grep -q old "$2/text""#, |_, _| ()), texts("old", "newold"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_signed_app_that_changed_is_not_whole() {
+        let app = scratch("whole").join("Asterism.app");
+        let icon = app.join("Contents/Resources/icon.icns");
+        std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::copy("/usr/bin/true", app.join("Contents/MacOS/asterism")).unwrap();
+        std::fs::write(&icon, "an icon").unwrap();
+        let plist = r#"<plist version="1.0"><dict><key>CFBundleExecutable</key><string>asterism</string></dict></plist>"#;
+        std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        run("codesign", &["--force", "--deep", "--sign", "-", &app.to_string_lossy()]).unwrap();
+        assert!(whole(&app));
+        std::fs::write(&icon, "an ico").unwrap();
+        assert!(!whole(&app));
+        std::fs::remove_file(&icon).unwrap();
+        assert!(!whole(&app));
+        std::fs::remove_dir_all(app.parent().unwrap()).unwrap();
+        assert!(!whole(&app));
     }
 }
