@@ -258,8 +258,16 @@ impl Shell {
         let updates_task = cx.spawn(async move |this, cx| {
             while feed.changed().await.is_ok() {
                 let Some((graph, usage)) = feed.borrow_and_update().clone() else { continue };
+                // Made up here: once per update (the Usage tab tells a new usage by its `Arc`), and after the other
+                // machines were merged in.
                 #[cfg(feature = "snapshot")]
-                let graph = if crate::demo::on() { Arc::new(crate::demo::graph(&graph)) } else { graph };
+                let (graph, usage) = if crate::demo::on() {
+                    let graph = crate::demo::graph(&graph);
+                    let usage = Arc::new(crate::demo::usage(&usage, &graph));
+                    (Arc::new(graph), usage)
+                } else {
+                    (graph, usage)
+                };
                 let alive = this.update(cx, |s, cx| {
                     if let Some(old) = s.graph.clone()
                         && s.replay.is_none()
