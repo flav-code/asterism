@@ -1457,7 +1457,6 @@ impl Shell {
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(div().text_size(px(13.0)).text_color(text()).child(title))
-                                .when(what == Kept::History, |d| d.child(chip(t!("storage.cache").into_owned(), blue())))
                                 .child(div().font_family(MONO).text_size(px(11.0)).text_color(faint()).child(match size {
                                     0 => t!("storage.nothing").into_owned(),
                                     // Settings and layouts are a few thousand bytes: "0 MB" would say nothing.
@@ -2615,8 +2614,8 @@ impl Render for Shell {
             }
         }
         // The loader's bar slides to the share of history read; once all is read it fades out. It comes back each time
-        // something is read again: another machine that connects after this one was read (its agent reads everything
-        // again after an update), or a history that was reset.
+        // something is read again: another machine that connects after this one was read (its agent reads what
+        // its transcripts gained), or a history that was reset.
         if let Some(u) = self.usage.clone() {
             let now = Instant::now();
             let dt = (now - self.load_last).as_secs_f32();
@@ -2729,7 +2728,7 @@ enum SettingsPage {
 /// What Asterism keeps on this computer, by kind: each can be reset on the settings' storage page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kept {
-    /// What was read of the transcripts: a cache.
+    /// What was read of the transcripts. For those deleted since, nothing else has it.
     History,
     /// Where each bubble was left on the map.
     Layout,

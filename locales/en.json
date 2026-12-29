@@ -417,10 +417,9 @@
     "title": "Storage",
     "sub": "What Asterism keeps on this computer. None of it leaves it, and the other machines you added are never reset from here.",
     "open_folder": "Open the folder",
-    "cache": "cache",
     "nothing": "nothing kept",
     "history": "History",
-    "history_sub": "What was read of your transcripts, so that a launch reads only what is new. A cache: resetting it loses nothing, the history is read again.",
+    "history_sub": "What was read of your transcripts, so that a launch reads only what is new. Reset, the history is read again, and what came from deleted transcripts is lost.",
     "history_detail": "%{transcripts} · %{replies} · %{read} read",
     "history_reading": "Being read: %{read} of %{total}",
     "transcripts_n": {

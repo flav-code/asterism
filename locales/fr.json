@@ -417,10 +417,9 @@
     "title": "Stockage",
     "sub": "Ce qu'Asterism garde sur cet ordinateur. Rien n'en sort, et les autres machines ajoutées ne sont jamais réinitialisées d'ici.",
     "open_folder": "Ouvrir le dossier",
-    "cache": "cache",
     "nothing": "rien de gardé",
     "history": "Historique",
-    "history_sub": "Ce qui a été lu de vos transcripts, pour qu'un lancement ne lise que le nouveau. C'est un cache : le réinitialiser ne perd rien, l'historique est relu.",
+    "history_sub": "Ce qui a été lu de vos transcripts, pour qu'un lancement ne lise que le nouveau. Réinitialisé, l'historique est relu, et ce qui venait de transcripts supprimés est perdu.",
     "history_detail": "%{transcripts} · %{replies} · %{read} lus",
     "history_reading": "Lecture en cours : %{read} sur %{total}",
     "transcripts_n": {

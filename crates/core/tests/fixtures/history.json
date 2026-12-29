@@ -1,0 +1,371 @@
+{
+  "format": 1,
+  "transcripts": {
+    "files": {
+      "aaa.jsonl": {
+        "agent": false,
+        "carry": [
+          123,
+          34,
+          116,
+          121,
+          112,
+          101,
+          34,
+          58,
+          34,
+          97,
+          115,
+          115,
+          105,
+          115,
+          116
+        ],
+        "cwd": "/srv/api",
+        "entrypoint": "cli",
+        "last": {
+          "detail": "Review",
+          "tool": "SendMessage",
+          "ts": 1794139500000
+        },
+        "modified": 1800000000000,
+        "offset": 1899,
+        "pending": {
+          "t2": 1
+        },
+        "prompt": "Fix the login page",
+        "sent": [
+          {
+            "id": "t1",
+            "note": "sent",
+            "ok": true,
+            "summary": "Review",
+            "text": "Look at it",
+            "to": "bbb",
+            "ts": 1794139320000
+          },
+          {
+            "id": "t2",
+            "note": "",
+            "ok": null,
+            "summary": "Review",
+            "text": "Look at it",
+            "to": "bbb",
+            "ts": 1794139500000
+          }
+        ],
+        "size": 1899,
+        "started": 1794139200000,
+        "title": "Login",
+        "tokens": {
+          "cwd": "/srv/api",
+          "days": {
+            "<day>": {
+              "cr": 3000000,
+              "cw": 4000000,
+              "i": 1000000,
+              "n": 1,
+              "np": 1,
+              "o": 2000005,
+              "usd": 140.0
+            }
+          },
+          "hours": {
+            "<hour>": {
+              "cr": 3000000,
+              "cw": 4000000,
+              "i": 1000000,
+              "n": 1,
+              "np": 1,
+              "o": 2000005,
+              "usd": 140.0
+            }
+          },
+          "last": {
+            "id": "msg_1",
+            "parts": [
+              [
+                "claude-test-1",
+                {
+                  "cr": 3000000,
+                  "cw": 4000000,
+                  "i": 1000000,
+                  "n": 1,
+                  "np": 0,
+                  "o": 2000000,
+                  "usd": 140.0
+                }
+              ],
+              [
+                "claude-next-9",
+                {
+                  "cr": 0,
+                  "cw": 0,
+                  "i": 0,
+                  "n": 0,
+                  "np": 1,
+                  "o": 5,
+                  "usd": 0.0
+                }
+              ]
+            ],
+            "ts": 1794139320000
+          },
+          "slug": "calm-sea",
+          "total": {
+            "cr": 3000000,
+            "cw": 4000000,
+            "i": 1000000,
+            "n": 1,
+            "np": 1,
+            "o": 2000005,
+            "usd": 140.0
+          }
+        }
+      },
+      "agent-a1.jsonl": {
+        "agent": true,
+        "carry": [],
+        "cwd": null,
+        "entrypoint": null,
+        "last": {
+          "detail": "Done",
+          "tool": "reply",
+          "ts": 1794139560000
+        },
+        "modified": 1799999940000,
+        "offset": 830,
+        "pending": {
+          "t1": 0
+        },
+        "prompt": null,
+        "sent": [
+          {
+            "id": "t1",
+            "note": "",
+            "ok": null,
+            "summary": "Review",
+            "text": "Look at it",
+            "to": "bbb",
+            "ts": 1794139320000
+          }
+        ],
+        "size": 830,
+        "started": 0,
+        "title": null,
+        "tokens": {
+          "cwd": "/srv/api",
+          "days": {
+            "<day>": {
+              "cr": 0,
+              "cw": 0,
+              "i": 0,
+              "n": 1,
+              "np": 0,
+              "o": 500000,
+              "usd": 10.0
+            }
+          },
+          "hours": {
+            "<hour>": {
+              "cr": 0,
+              "cw": 0,
+              "i": 0,
+              "n": 1,
+              "np": 0,
+              "o": 500000,
+              "usd": 10.0
+            }
+          },
+          "last": {
+            "id": "msg_4",
+            "parts": [
+              [
+                "claude-test-1-20261101",
+                {
+                  "cr": 0,
+                  "cw": 0,
+                  "i": 0,
+                  "n": 1,
+                  "np": 0,
+                  "o": 500000,
+                  "usd": 10.0
+                }
+              ]
+            ],
+            "ts": 1794139560000
+          },
+          "slug": "calm-sea",
+          "total": {
+            "cr": 0,
+            "cw": 0,
+            "i": 0,
+            "n": 1,
+            "np": 0,
+            "o": 500000,
+            "usd": 10.0
+          }
+        }
+      }
+    }
+  },
+  "usage": {
+    "biggest": {
+      "model": "claude-test-1",
+      "o": 2000000,
+      "ts": 1794139320000
+    },
+    "day": [
+      [
+        {
+          "agent": false,
+          "day": "<day>",
+          "model": "claude-next-9"
+        },
+        {
+          "cr": 0,
+          "cw": 0,
+          "i": 0,
+          "n": 0,
+          "np": 1,
+          "o": 5,
+          "usd": 0.0
+        }
+      ],
+      [
+        {
+          "agent": false,
+          "day": "<day>",
+          "model": "claude-test-1"
+        },
+        {
+          "cr": 3000000,
+          "cw": 4000000,
+          "i": 1000000,
+          "n": 1,
+          "np": 0,
+          "o": 2000000,
+          "usd": 140.0
+        }
+      ],
+      [
+        {
+          "agent": true,
+          "day": "<day>",
+          "model": "claude-test-1"
+        },
+        {
+          "cr": 0,
+          "cw": 0,
+          "i": 0,
+          "n": 1,
+          "np": 0,
+          "o": 500000,
+          "usd": 10.0
+        }
+      ]
+    ],
+    "first": 1794139260000,
+    "hour": [
+      [
+        {
+          "agent": false,
+          "day": "<hour>",
+          "model": "claude-next-9"
+        },
+        {
+          "cr": 0,
+          "cw": 0,
+          "i": 0,
+          "n": 0,
+          "np": 1,
+          "o": 5,
+          "usd": 0.0
+        }
+      ],
+      [
+        {
+          "agent": false,
+          "day": "<hour>",
+          "model": "claude-test-1"
+        },
+        {
+          "cr": 3000000,
+          "cw": 4000000,
+          "i": 1000000,
+          "n": 1,
+          "np": 0,
+          "o": 2000000,
+          "usd": 140.0
+        }
+      ],
+      [
+        {
+          "agent": true,
+          "day": "<hour>",
+          "model": "claude-test-1"
+        },
+        {
+          "cr": 0,
+          "cw": 0,
+          "i": 0,
+          "n": 1,
+          "np": 0,
+          "o": 500000,
+          "usd": 10.0
+        }
+      ]
+    ],
+    "minute": {
+      "29902322": {
+        "cr": 3000000,
+        "cw": 4000000,
+        "i": 1000000,
+        "n": 1,
+        "np": 1,
+        "o": 2000005,
+        "usd": 140.0
+      },
+      "29902326": {
+        "cr": 0,
+        "cw": 0,
+        "i": 0,
+        "n": 1,
+        "np": 0,
+        "o": 500000,
+        "usd": 10.0
+      }
+    },
+    "prices": {
+      "date": "2026-12-22",
+      "models": {
+        "claude-test-1": {
+          "fast": 2.0,
+          "long": null,
+          "rates": {
+            "cache_read": 1.0,
+            "cache_write": 5.0,
+            "cache_write_1h": 8.0,
+            "input": 4.0,
+            "output": 20.0
+          }
+        }
+      }
+    },
+    "seen": [
+      "msg_1",
+      "msg_4"
+    ],
+    "tool_ids": [
+      "t1",
+      "t2"
+    ],
+    "tools": {
+      "SendMessage": 2
+    },
+    "unpriced": {
+      "claude-next-9": 1
+    },
+    "version": 3
+  }
+}

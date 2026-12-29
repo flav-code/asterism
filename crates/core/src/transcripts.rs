@@ -32,7 +32,7 @@ pub struct Move {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Transcript {
-    offset: u64,
+    pub(crate) offset: u64,
     carry: Vec<u8>,
     pending: HashMap<String, usize>,
     pub sent: Vec<Sent>,
