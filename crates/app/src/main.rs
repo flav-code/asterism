@@ -6,7 +6,9 @@
 mod accounts;
 mod bubbles;
 mod dash;
-#[cfg(feature = "snapshot")]
+// Tested without the feature too: CI turns none on.
+#[cfg(any(feature = "snapshot", test))]
+#[cfg_attr(not(feature = "snapshot"), allow(dead_code))]
 mod demo;
 mod glide;
 mod icons;
