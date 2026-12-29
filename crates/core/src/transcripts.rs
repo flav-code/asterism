@@ -1,13 +1,19 @@
 //! Transcripts, read as they grow: the messages sessions send each other (SendMessage and its result), each
 //! session's latest move, its custom title and its token usage. Each file is read from where the last read stopped.
-use crate::usage::{FileTotals, Usage};
+use crate::usage::{FileTotals, Prices, Spent, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::value::RawValue;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// What one thread reads and parses at a time: a part of a file, or a whole smaller one.
+const CHUNK: u64 = 1 << 20;
 
 /// A SendMessage call, and what its result said.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,6 +94,123 @@ fn content(j: &Value) -> impl Iterator<Item = &Value> {
     j.pointer("/message/content").and_then(Value::as_array).into_iter().flatten()
 }
 
+/// An assistant line, as far as it is used: the rest is skipped, not copied. The fields stay raw so that one of an odd
+/// type reads as absent, and does not fail the whole line.
+#[derive(Deserialize)]
+pub(crate) struct Line<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<&'a RawValue>,
+    pub timestamp: Option<&'a RawValue>,
+    pub cwd: Option<&'a RawValue>,
+    pub slug: Option<&'a RawValue>,
+    pub message: Option<Message<'a>>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Message<'a> {
+    #[serde(borrow)]
+    pub id: Option<&'a RawValue>,
+    pub model: Option<&'a RawValue>,
+    pub usage: Option<&'a RawValue>,
+    content: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Block<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<&'a RawValue>,
+    pub id: Option<&'a RawValue>,
+    pub name: Option<&'a RawValue>,
+    input: Option<&'a RawValue>,
+    text: Option<&'a RawValue>,
+}
+
+impl<'a> Block<'a> {
+    pub fn is_tool_use(&self) -> bool {
+        string(self.kind).as_deref() == Some("tool_use")
+    }
+    fn input(&self) -> HashMap<String, &'a RawValue> {
+        field(self.input).unwrap_or_default()
+    }
+}
+
+/// A raw field as `T`; none when it is something else.
+fn field<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Option<T> {
+    serde_json::from_str(raw?.get()).ok()
+}
+
+pub(crate) fn string(raw: Option<&RawValue>) -> Option<String> {
+    field(raw)
+}
+
+/// What a line says whatever came before it in its transcript, so that any thread can take it out.
+pub(crate) enum What {
+    Title(Option<String>),
+    /// An assistant line's: what it spent, the latest move and the messages it sends.
+    Said(Option<Spent>, Option<Move>, Vec<Sent>),
+}
+
+/// None for the lines that depend on those before them: `handle` reads these.
+pub(crate) fn parse(line: &str, prices: &Prices) -> Option<What> {
+    if line.contains("\"type\":\"custom-title\"") {
+        let j = serde_json::from_str::<Value>(line).ok().filter(|j| j.get("type").and_then(Value::as_str) == Some("custom-title"));
+        return Some(What::Title(j.and_then(|j| Some(j.get("customTitle")?.as_str()?.to_string()))));
+    }
+    if !line.contains("\"type\":\"assistant\"") {
+        return None;
+    }
+    let nothing = Some(What::Said(None, None, Vec::new()));
+    let Ok(j) = serde_json::from_str::<Line>(line) else { return nothing };
+    let Some(m) = j.message.as_ref().filter(|_| string(j.kind).as_deref() == Some("assistant")) else { return nothing };
+    let blocks: Vec<Block> = field(m.content).unwrap_or_default();
+    let ts = string(j.timestamp).as_deref().and_then(crate::sessions::iso_ms).unwrap_or(0);
+    let last = if let Some(t) = blocks.iter().rev().find(|b| b.is_tool_use()) {
+        let (name, input) = (string(t.name).unwrap_or_default(), t.input());
+        let detail = ["description", "summary", "command", "file_path", "query", "url", "pattern", "prompt", "title"]
+            .iter()
+            .find_map(|k| string(input.get(*k).copied()).filter(|s| !s.is_empty()))
+            .map(|s| plain(&s))
+            .unwrap_or_default();
+        Some(Move { tool: name.rsplit("__").next().unwrap_or(&name).to_string(), detail, ts })
+    } else {
+        blocks.iter().find_map(|b| string(b.text)).map(|text| Move { tool: "reply".into(), detail: plain(&text), ts })
+    };
+    let sent = blocks.iter().filter(|b| b.is_tool_use() && string(b.name).as_deref() == Some("SendMessage")).filter_map(|b| {
+        let input = b.input();
+        let to: Value = field(input.get("to").copied())?;
+        let text = |k: &str| string(input.get(k).copied()).unwrap_or_default();
+        Some(Sent {
+            id: string(b.id)?,
+            ts,
+            to: to.as_str().map_or_else(|| to.to_string(), str::to_string),
+            summary: clip(&text("summary"), 140),
+            text: clip(&text("message"), 320),
+            ok: None,
+            note: String::new(),
+        })
+    });
+    let sent = sent.collect();
+    Some(What::Said(m.usage.map(|_| Spent::of(prices, &j, m, &blocks, ts)), last, sent))
+}
+
+impl What {
+    fn count(self, st: &mut Transcript, usage: &mut Usage, now_ms: u64) {
+        match self {
+            What::Title(title) => st.title = title.or(st.title.take()),
+            What::Said(spent, last, sent) => {
+                if let Some(spent) = spent {
+                    usage.add_spent(&mut st.tokens, spent, st.agent, now_ms);
+                }
+                st.last = last.or(st.last.take());
+                for m in sent {
+                    st.pending.insert(m.id.clone(), st.sent.len());
+                    st.sent.push(m);
+                }
+            }
+        }
+    }
+}
+
 fn handle(st: &mut Transcript, line: &str, usage: &mut Usage, now_ms: u64) {
     if st.prompt.is_none()
         && line.contains("\"type\":\"user\"")
@@ -107,56 +230,8 @@ fn handle(st: &mut Transcript, line: &str, usage: &mut Usage, now_ms: u64) {
         // Tags are the app's own lines (a command's output, a scheduled task), not what someone asked.
         st.prompt = text.filter(|t| !t.trim().is_empty() && !t.trim_start().starts_with('<')).map(plain);
     }
-    if line.contains("\"type\":\"custom-title\"") {
-        if let Ok(j) = serde_json::from_str::<Value>(line)
-            && j.get("type").and_then(Value::as_str) == Some("custom-title")
-            && let Some(t) = j.get("customTitle").and_then(Value::as_str)
-        {
-            st.title = Some(t.to_string());
-        }
-        return;
-    }
-    if line.contains("\"type\":\"assistant\"") {
-        let Ok(j) = serde_json::from_str::<Value>(line) else { return };
-        if j.get("type").and_then(Value::as_str) != Some("assistant") {
-            return;
-        }
-        if j.pointer("/message/usage").is_some() {
-            usage.add(&mut st.tokens, &j, st.agent, now_ms);
-        }
-        let ts = j.get("timestamp").and_then(Value::as_str).and_then(crate::sessions::iso_ms).unwrap_or(0);
-        let blocks: Vec<&Value> = content(&j).collect();
-        if let Some(t) = blocks.iter().rev().find(|b| b.get("type").and_then(Value::as_str) == Some("tool_use")) {
-            let name = t.get("name").and_then(Value::as_str).unwrap_or_default();
-            let input = t.get("input").cloned().unwrap_or_default();
-            let detail = ["description", "summary", "command", "file_path", "query", "url", "pattern", "prompt", "title"]
-                .iter()
-                .find_map(|k| input.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
-                .map(plain)
-                .unwrap_or_default();
-            st.last = Some(Move { tool: name.rsplit("__").next().unwrap_or(name).to_string(), detail, ts });
-        } else if let Some(text) = blocks.iter().find_map(|b| b.get("text").and_then(Value::as_str)) {
-            st.last = Some(Move { tool: "reply".into(), detail: plain(text), ts });
-        }
-        for b in blocks {
-            if b.get("type").and_then(Value::as_str) == Some("tool_use")
-                && b.get("name").and_then(Value::as_str) == Some("SendMessage")
-                && let (Some(id), Some(to)) = (b.get("id").and_then(Value::as_str), b.pointer("/input/to"))
-            {
-                let to = to.as_str().map_or_else(|| to.to_string(), str::to_string);
-                let text = |k: &str| b.pointer(&format!("/input/{k}")).and_then(Value::as_str).unwrap_or_default().to_string();
-                st.pending.insert(id.to_string(), st.sent.len());
-                st.sent.push(Sent {
-                    id: id.into(),
-                    ts,
-                    to,
-                    summary: clip(&text("summary"), 140),
-                    text: clip(&text("message"), 320),
-                    ok: None,
-                    note: String::new(),
-                });
-            }
-        }
+    if let Some(what) = parse(line, &usage.prices) {
+        what.count(st, usage, now_ms);
     } else if !st.pending.is_empty() && line.contains("\"tool_result\"") {
         let Ok(j) = serde_json::from_str::<Value>(line) else { return };
         for b in content(&j) {
@@ -177,9 +252,101 @@ fn handle(st: &mut Transcript, line: &str, usage: &mut Usage, now_ms: u64) {
     }
 }
 
+/// A part of a transcript, for one thread to read and parse: the lines that begin between `from` and `to`.
+struct Part<'a> {
+    path: &'a Path,
+    /// Where this reading of the file began, and what the one before left there of a line.
+    first: Option<Vec<u8>>,
+    from: u64,
+    to: u64,
+    /// Up to where this reading goes: the part's last line can end after `to`, not after this.
+    end: u64,
+}
+
+/// What a thread found in a `Part`.
+#[derive(Default)]
+struct Chunk {
+    /// Its whole lines.
+    data: Vec<u8>,
+    /// What they say, each with where it is; `handle` reads the lines between them when they matter.
+    found: Vec<(Range<usize>, What)>,
+    /// The line that the reading's end cuts, empty when it cuts none. None when no line begins in the part.
+    carry: Option<Vec<u8>>,
+}
+
+/// The lines of `data`, which ends with a line break, with where each one is.
+fn lines(data: &[u8]) -> impl Iterator<Item = (Range<usize>, &[u8])> {
+    data.split_inclusive(|b| *b == b'\n').scan(0, |at, line| {
+        let from = *at;
+        *at += line.len();
+        Some((from..*at, &line[..line.len() - 1]))
+    })
+}
+
+/// Reads the next `len` bytes into `data`; none when they are not there.
+fn more(f: &mut fs::File, len: u64, data: &mut Vec<u8>) -> Option<()> {
+    (f.take(len).read_to_end(data).ok()? as u64 == len).then_some(())
+}
+
+impl Part<'_> {
+    /// None when the file can't be read, or no longer goes that far.
+    fn read(self, prices: &Prices) -> Option<Chunk> {
+        let mut f = fs::File::open(self.path).ok()?;
+        let is_break = |b: &u8| *b == b'\n';
+        // The byte before a later part says whether a line begins right at `from`.
+        let from = self.from - u64::from(self.first.is_none());
+        f.seek(SeekFrom::Start(from)).ok()?;
+        let later = self.first.is_none();
+        let mut data = self.first.unwrap_or_default();
+        data.reserve((self.to - from) as usize);
+        more(&mut f, self.to - from, &mut data)?;
+        if later {
+            let Some(i) = data.iter().position(is_break).filter(|i| i + 1 < data.len()) else { return Some(Chunk::default()) };
+            data.drain(..=i);
+        }
+        let mut at = self.to;
+        while data.last().is_some_and(|b| !is_break(b)) && at < self.end {
+            let (seen, len) = (data.len(), (self.end - at).min(64 << 10));
+            more(&mut f, len, &mut data)?;
+            at += len;
+            let end = data[seen..].iter().position(is_break).map_or(data.len(), |i| seen + i + 1);
+            data.truncate(end);
+        }
+        let carry = data.split_off(data.iter().rposition(is_break).map_or(0, |i| i + 1));
+        let found = lines(&data).filter_map(|(at, line)| Some((at, parse(&String::from_utf8_lossy(line), prices)?))).collect();
+        Some(Chunk { data, found, carry: Some(carry) })
+    }
+}
+
+impl Chunk {
+    fn count(self, st: &mut Transcript, usage: &mut Usage, now_ms: u64) {
+        let end = self.data.len();
+        let mut from = 0;
+        for (at, what) in self.found.into_iter().map(|(at, what)| (at, Some(what))).chain([(end..end, None)]) {
+            for (_, line) in lines(&self.data[from..at.start]) {
+                // Nothing else in them is used.
+                if st.prompt.is_some() && st.pending.is_empty() {
+                    break;
+                }
+                handle(st, &String::from_utf8_lossy(line), usage, now_ms);
+            }
+            from = at.end;
+            if let Some(what) = what {
+                what.count(st, usage, now_ms);
+            }
+        }
+        if let Some(carry) = self.carry {
+            st.carry = carry;
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Transcripts {
     pub files: HashMap<PathBuf, Transcript>,
+    /// How many threads read and parse; none: all the computer can run but two, left to the rest of it.
+    #[serde(skip)]
+    pub threads: Option<usize>,
 }
 
 impl Transcripts {
@@ -202,34 +369,65 @@ impl Transcripts {
         st.size = md.len();
     }
 
-    /// Reads what `path` had gained when last looked at, at most `budget` bytes (taken from it): the rest waits for a
-    /// later call. The file is not touched when it gained nothing. None when it was never looked at or can't be read.
-    pub fn read(&mut self, path: &Path, usage: &mut Usage, now_ms: u64, budget: &mut u64) -> Option<&Transcript> {
-        let st = self.files.get_mut(path)?;
-        let len = st.size;
-        if len > st.offset && *budget > 0 {
-            let mut f = fs::File::open(path).ok()?;
-            f.seek(SeekFrom::Start(st.offset)).ok()?;
-            let mut chunk = vec![0; (len - st.offset).min(8 << 20).min(*budget) as usize];
-            while st.offset < len && *budget > 0 {
-                let want = (chunk.len() as u64).min(*budget) as usize;
-                let read = f.read(&mut chunk[..want]).ok()?;
-                if read == 0 {
-                    break;
-                }
-                st.offset += read as u64;
-                *budget -= read as u64;
-                let mut data = std::mem::take(&mut st.carry);
-                data.extend_from_slice(&chunk[..read]);
-                let mut start = 0;
-                while let Some(i) = data[start..].iter().position(|b| *b == b'\n') {
-                    handle(st, &String::from_utf8_lossy(&data[start..start + i]), usage, now_ms);
-                    start += i + 1;
-                }
-                st.carry = data[start..].to_vec();
-            }
+    /// Reads what `paths` had gained when last looked at, in their order, at most `budget` bytes (taken from it):
+    /// the rest waits for a later call. Returns how many are done with, from the first one: read to that end, or that
+    /// can't be. Several threads read and parse, a few chunks ahead; this one counts what they found, one chunk after
+    /// the other, so the totals are the same whatever their number.
+    pub fn read(&mut self, paths: &[PathBuf], usage: &mut Usage, now_ms: u64, budget: &mut u64) -> usize {
+        let all = || std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1));
+        // No more threads than there are parts to read: a step that finds nothing new starts none.
+        let parts = paths.iter().filter_map(|p| self.files.get(p)).filter(|st| !st.complete());
+        let parts = parts.flat_map(|st| (st.offset..st.size).step_by(CHUNK as usize));
+        let threads = parts.take(self.threads.unwrap_or_else(all)).count();
+        if threads == 0 {
+            return paths.len();
         }
-        Some(st)
+        let prices = usage.prices.clone();
+        let (ask, asked) = mpsc::channel::<(Part, mpsc::Sender<Option<Chunk>>)>();
+        let asked = Mutex::new(asked);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    loop {
+                        let next = asked.lock().expect("no thread panics with it").recv();
+                        let Ok((part, back)) = next else { break };
+                        back.send(part.read(&prices)).ok();
+                    }
+                });
+            }
+            let ask = ask; // dropped at the end, which ends the threads
+            // What is asked for and not counted yet, and up to where: file `done`, from which byte to which.
+            let (mut ahead, mut done, mut file) = (VecDeque::new(), 0, None);
+            loop {
+                while ahead.len() < 4 * threads && done < paths.len() {
+                    let path = paths[done].as_path();
+                    let st = self.files.get(path);
+                    let (from, end) = file.or(st.map(|st| (st.offset, st.size))).unwrap_or_default();
+                    if from >= end {
+                        (done, file) = (done + 1, None);
+                        continue;
+                    }
+                    if *budget == 0 {
+                        break;
+                    }
+                    let to = end.min(from + CHUNK.min(*budget));
+                    let first = st.filter(|_| file.is_none()).map(|st| st.carry.clone());
+                    let (back, chunk) = mpsc::channel();
+                    let part = Part { path, first, from, to, end: end.min(from.saturating_add(*budget)) };
+                    ask.send((part, back)).expect("the threads wait for more");
+                    ahead.push_back((path, from, to, chunk));
+                    (*budget, file) = (*budget - (to - from), Some((to, end)));
+                }
+                let Some((path, from, to, chunk)) = ahead.pop_front() else { return done };
+                // One that can't be read leaves the rest of its file for later.
+                if let Ok(Some(chunk)) = chunk.recv()
+                    && let Some(st) = self.files.get_mut(path).filter(|st| st.offset == from)
+                {
+                    st.offset = to;
+                    chunk.count(st, usage, now_ms);
+                }
+            }
+        })
     }
 }
 
@@ -247,10 +445,12 @@ mod tests {
         let (mut t, mut usage) = (Transcripts::default(), Usage::default());
         let mut budget = 1000;
         t.look(&path, &fs::metadata(&path).unwrap());
-        assert!(!t.read(&path, &mut usage, 0, &mut budget).unwrap().complete());
-        assert_eq!(budget, 0, "the whole budget is used");
+        let paths = [path];
+        assert_eq!(t.read(&paths, &mut usage, 0, &mut budget), 0);
+        assert_eq!((budget, t.read_bytes()), (0, 1000), "the whole budget is used");
         budget = u64::MAX;
-        assert!(t.read(&path, &mut usage, 0, &mut budget).unwrap().complete());
+        assert_eq!(t.read(&paths, &mut usage, 0, &mut budget), 1);
+        assert!(t.files[&paths[0]].complete());
         fs::remove_dir_all(&dir).ok();
     }
 

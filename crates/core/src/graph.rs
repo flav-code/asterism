@@ -27,6 +27,8 @@ const SCAN_DAYS: u64 = 14;
 /// within a fraction of a second, then more each build.
 const FIRST_READ: u64 = 8 << 20;
 const READ_BUDGET: u64 = 96 << 20;
+/// How long `follow` reads on between two maps, until all was read once.
+pub const MAP_EVERY: Duration = Duration::from_millis(300);
 /// How old an agent process must be to count without a registry file: a session writes its own as it starts, and a
 /// `claude --version` is over by then.
 const UNLISTED_AFTER_MS: u64 = 4000;
@@ -380,7 +382,8 @@ fn node(id: &str, kind: NodeKind, title: &str, project: &str) -> Node {
 pub struct Visualizer {
     pub transcripts: Transcripts,
     pub usage: Usage,
-    /// Every transcript (main and subagent), newest first, for the full scan.
+    /// Every transcript (main and subagent), in the order the full scan reads them: those of the first map's open and
+    /// recent sessions, then the others, newest first.
     all: Vec<PathBuf>,
     scanned: usize,
     ready: bool,
@@ -388,6 +391,8 @@ pub struct Visualizer {
     index: BTreeMap<String, PathBuf>,
     /// The subagents of each session, by the session's folder (its transcript's path without `.jsonl`) then by id.
     agents: HashMap<PathBuf, BTreeMap<String, Subagent>>,
+    /// The transcripts of the sessions that the desktop app or the registry names, until all were read once.
+    named: HashSet<String>,
     /// The last map: who each transcript belongs to, for usage per session.
     cli_to_node: HashMap<String, String>,
     builds: u64,
@@ -472,8 +477,11 @@ impl Visualizer {
     }
 
     /// Every transcript there is, and the subagents of each session. The file system is asked about each file here,
-    /// once per build, and a meta file is opened only when it changed.
+    /// once per build, and a meta file is opened only when it changed. While the full scan runs, the first list stays.
     fn list(&mut self, home: &Path) {
+        if !self.ready && !self.all.is_empty() {
+            return;
+        }
         let is_transcript = |f: &Path| f.extension().is_some_and(|e| e == "jsonl");
         let (mut all, mut bytes, mut before) = (Vec::with_capacity(self.all.len()), 0, std::mem::take(&mut self.agents));
         self.index.clear();
@@ -526,26 +534,55 @@ impl Visualizer {
         self.all = all;
     }
 
-    /// One step of reading every transcript: the first pass within `budget`, newest files first, then every file again
-    /// for what it gained.
+    /// One step of reading every transcript: the first pass within `budget`, then every file again for what it gained.
     fn full_scan_step(&mut self, now_ms: u64, budget: &mut u64) {
-        if self.ready {
-            for f in &self.all {
-                self.transcripts.read(f, &mut self.usage, now_ms, budget);
-            }
-            // Still all read, those that are new too.
-            self.scanned = self.all.len();
-        } else {
-            while self.scanned < self.all.len() && *budget > 0 {
-                let f = self.all[self.scanned].clone();
-                if !self.transcripts.read(&f, &mut self.usage, now_ms, budget).is_none_or(|t| t.complete()) {
-                    break;
-                }
-                self.scanned += 1;
-            }
-        }
+        let from = if self.ready { 0 } else { self.scanned };
+        self.scanned = from + self.transcripts.read(&self.all[from..], &mut self.usage, now_ms, budget);
         self.ready = self.scanned >= self.all.len();
         self.usage.trim_minutes(now_ms);
+        if self.ready || self.builds == 0 {
+            return;
+        }
+        // The recent closed sessions this step found are on the map from now on: their subagents are read next.
+        let cutoff = now_ms.saturating_sub(SCAN_DAYS * 86_400_000);
+        let mut found: Vec<(Reverse<u64>, &str, &PathBuf)> = self.all[from..=self.scanned]
+            .iter()
+            .filter_map(|f| {
+                let (id, st) = (f.file_stem()?.to_str()?, self.transcripts.files.get(f)?);
+                let (last_at, closed) = (st.modified.max(st.started), self.index.get(id) == Some(f) && !self.named.contains(id));
+                let shown = closed && st.last.is_some() && st.entrypoint.as_deref() != Some("claude-desktop");
+                (shown && last_at >= cutoff).then_some((Reverse(last_at), id, f))
+            })
+            .collect();
+        found.sort();
+        let found: Vec<PathBuf> = found.into_iter().map(|(.., f)| f.clone()).collect();
+        self.read_first(&found);
+    }
+
+    /// Puts these transcripts and their subagents', in this order, before the others the full scan still has to read.
+    fn read_first(&mut self, paths: &[PathBuf]) {
+        let mut rank: HashMap<&PathBuf, usize> = HashMap::new();
+        for path in paths {
+            let agents = self.agents.get(&path.with_extension("")).into_iter().flat_map(BTreeMap::values);
+            for f in std::iter::once(path).chain(agents.filter_map(|a| a.transcript.as_ref())) {
+                if self.transcripts.files.get(f).is_some_and(|t| !t.complete()) {
+                    let next = rank.len();
+                    rank.entry(f).or_insert(next);
+                }
+            }
+        }
+        if !rank.is_empty() {
+            self.all[self.scanned..].sort_by_cached_key(|f| rank.get(f).copied().unwrap_or(usize::MAX));
+        }
+    }
+
+    /// Goes on with the full scan for `time`, or to its end, once a first map was built. It makes no map: that takes
+    /// time too, and a few a second are enough.
+    pub fn read_on(&mut self, now_ms: u64, time: Duration) {
+        let end = Instant::now() + time;
+        while !self.ready && Instant::now() < end {
+            self.full_scan_step(now_ms, &mut { READ_BUDGET });
+        }
     }
 
     /// The transcript of a session, as far as it was read.
@@ -684,6 +721,9 @@ impl Visualizer {
             }
         }
 
+        if !ready {
+            self.named = cli_to_node.keys().cloned().collect();
+        }
         // Terminal sessions that nothing else names: closed ones, which leave the registry (on a server, nearly all of
         // them). Their transcript says enough. The desktop app's own are left out: it lists those it still has.
         for (id, path) in &self.index {
@@ -757,19 +797,18 @@ impl Visualizer {
         let mut first: Vec<String> = order.clone();
         first.sort_by_cached_key(|id| Reverse((nodes[id].live, nodes[id].last_at)));
         first.retain(|id| nodes[id].live || nodes[id].last_at >= cutoff);
-        // The transcripts of a session that are there.
-        let index = &self.index;
-        let paths = |id: &String| cli.get(id).into_iter().flatten().filter_map(|c| index.get(c));
+        if self.builds == 0 && !ready {
+            let paths = first.iter().filter_map(|id| cli.get(id)).flatten().filter_map(|c| self.index.get(c));
+            self.read_first(&paths.cloned().collect::<Vec<_>>());
+        }
         let mut budget = if self.builds == 0 { FIRST_READ } else { READ_BUDGET };
         self.builds += 1;
         if !ready {
-            for path in first.iter().flat_map(paths) {
-                let agents = self.agents.get(&path.with_extension("")).into_iter().flat_map(BTreeMap::values);
-                for f in std::iter::once(path).chain(agents.filter_map(|a| a.transcript.as_ref())) {
-                    self.transcripts.read(f, &mut self.usage, now_ms, &mut budget);
-                }
-            }
+            self.full_scan_step(now_ms, &mut budget);
         }
+        // The transcripts of a session that are there.
+        let index = &self.index;
+        let paths = |id: &String| cli.get(id).into_iter().flatten().filter_map(|c| index.get(c));
         let files = &self.transcripts.files;
         // Each message with the session it was read from; only the ones kept are copied.
         let mut sent: Vec<(&Sent, &str)> = Vec::new();
@@ -901,9 +940,6 @@ impl Visualizer {
         resolved.sort_by_key(|m| m.ts);
         edges.retain(|e| nodes.contains_key(&e.from) && nodes.contains_key(&e.to));
 
-        if !ready {
-            self.full_scan_step(now_ms, &mut budget);
-        }
         self.cli_to_node = cli_to_node;
         self.titles =
             nodes.values().map(|n| (n.id.clone(), Titled { title: n.title.clone(), project: n.project.clone(), kind: n.kind })).collect();
@@ -1067,6 +1103,12 @@ impl Follower {
         }
     }
 
+    /// Goes on with the reading between two maps: the history first, then its second reading.
+    fn read_on(&mut self) {
+        let viz = self.next.as_mut().filter(|_| self.viz.ready).unwrap_or(&mut self.viz);
+        viz.read_on(ms(Some(SystemTime::now())), MAP_EVERY);
+    }
+
     /// Builds the map from the files under `home` and the processes that run, and counts the usage with `prices` (none:
     /// with those it has). False when the map shows nothing new and neither does the usage.
     fn step(&mut self, home: &Path, procs: &[Proc], prices: Option<&Prices>) -> bool {
@@ -1090,8 +1132,8 @@ impl Follower {
     }
 }
 
-/// Builds the map again and again from the files under `home`: in quick steps while the history is first read, then
-/// every 2 s. `send` gets each map that shows something new, with the latest usage, and returns false to stop. With a
+/// Builds the map again and again from the files under `home`: a few times a second while the history is first read,
+/// then every 2 s. `send` gets each map that shows something new, with the latest usage, and returns false to stop. With a
 /// `cache` file, what was read is kept there and the next call starts from it. `prices` is asked at each step for those
 /// in use; none keeps those the usage was counted with.
 pub fn follow(
@@ -1126,7 +1168,11 @@ pub fn follow(
             f.viz.save(path);
             (kept, kept_at, worktrees) = (f.viz.transcripts.read_bytes(), Instant::now(), known);
         }
-        std::thread::sleep(if f.usage.ready && f.next.is_none() { Duration::from_secs(2) } else { Duration::from_millis(16) });
+        if f.usage.ready && f.next.is_none() {
+            std::thread::sleep(Duration::from_secs(2));
+        } else {
+            f.read_on();
+        }
     }
 }
 
@@ -1503,6 +1549,95 @@ mod tests {
         );
         assert!(last.ready, "after {sent} sends the reading is at {} of {} transcripts", last.scanned, last.total);
         assert_eq!((last.scanned, last.total, last.read_bytes), (2, 2, last.total_bytes));
+        fs::remove_dir_all(&home).ok();
+    }
+
+    /// Several threads find what one does, whichever of them gets which part: with lines longer than a part, a reply said
+    /// in two lines, a message whose result comes much later, a fork that copies them all and a last line that is cut.
+    #[test]
+    fn several_threads_count_what_one_does() {
+        let home = std::env::temp_dir().join(format!("asterism-threads-test-{}", std::process::id()));
+        let dir = home.join(".claude/projects/-srv-api");
+        fs::create_dir_all(dir.join("fork/subagents")).unwrap();
+        let line = |v: Value| v.to_string() + "\n";
+        let user = |content: Value| {
+            line(serde_json::json!({ "type": "user", "cwd": "/srv/api", "entrypoint": "cli", "timestamp": "2026-11-08T09:59:00Z",
+                "message": { "content": content } }))
+        };
+        let said = |id: usize, tokens: u64, block: Value| {
+            line(serde_json::json!({ "type": "assistant", "timestamp": format!("2026-11-08T10:{:02}:{:02}Z", id / 60, id % 60),
+                "message": { "id": format!("msg_{id}"), "model": "claude-opus-5-5", "usage": { "output_tokens": tokens }, "content": [block] } }))
+        };
+        let text = |len: usize| serde_json::json!({ "type": "text", "text": "x".repeat(len) });
+        // Two lines a reply, the second one whole; one reply in 50 is longer than what a thread reads at a time.
+        let replies = |ids: std::ops::Range<usize>| -> String {
+            ids.map(|i| said(i, 1, text(10)) + &said(i, 10, text(if i % 50 == 7 { 1_400_000 } else { 3000 }))).collect()
+        };
+        let send = serde_json::json!({ "type": "tool_use", "id": "tu_1", "name": "SendMessage", "input": { "to": "Docs", "summary": "Hi", "message": "Hello" } });
+        let result = serde_json::json!([{ "type": "tool_result", "tool_use_id": "tu_1", "content": "Sent" }]);
+        let old = user("Fix the API".into()) + &said(900, 10, send) + &replies(0..150) + &user(result) + &replies(150..200);
+        let write = |name: &str, text: &str, age: u64| {
+            fs::write(dir.join(name), text).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+        };
+        write("old.jsonl", &old, 7200);
+        write("fork.jsonl", &(old.clone() + &replies(200..210) + r#"{"type":"assis"#), 3600);
+        write("fork/subagents/agent-a1.jsonl", &replies(205..260), 9000);
+        assert!(old.len() as u64 * 2 > FIRST_READ, "it takes several steps");
+
+        let now = ms(Some(SystemTime::now()));
+        let read = |threads: usize| {
+            let mut viz = Visualizer::default();
+            viz.transcripts.threads = Some(threads);
+            while !viz.ready {
+                viz.build(&home, &[], &[], now);
+                viz.read_on(now, MAP_EVERY);
+            }
+            let (graph, mut u) = (viz.build(&home, &[], &[], now), viz.usage_view());
+            u.days.sort_by_key(|d| (d.d.clone(), d.agent));
+            u.hours.sort_by_key(|d| (d.d.clone(), d.agent));
+            u.sessions.sort_by_key(|s| s.id.clone());
+            (graph, serde_json::to_value(&u).unwrap(), serde_json::to_value(&viz.transcripts).unwrap())
+        };
+        let (one, several) = (read(1), read(6));
+        assert!(one.0.same(&several.0), "the sessions and messages are the same");
+        assert_eq!(one.1, several.1, "so is the usage");
+        assert!(one.2 == several.2, "and all that is kept of each transcript");
+
+        // Each reply once, with its whole line, for the first transcript read that has it: the newest.
+        let tokens = |f: &str| several.2["files"][dir.join(f).to_str().unwrap()]["tokens"]["total"]["o"].as_u64();
+        assert_eq!(["fork.jsonl", "fork/subagents/agent-a1.jsonl", "old.jsonl"].map(tokens), [Some(2110), Some(500), Some(0)]);
+        let messages: Vec<_> = several.0.messages.iter().map(|m| (m.id.as_str(), m.ok, m.note.as_str())).collect();
+        assert_eq!(messages, [("tu_1", Some(true), "Sent")]);
+        let titles: Vec<_> = several.0.nodes.iter().filter(|n| n.kind == NodeKind::Cli).map(|n| n.title.as_str()).collect();
+        assert_eq!(titles, ["Fix the API"; 2]);
+        fs::remove_dir_all(&home).ok();
+    }
+
+    /// The order says which copy of a reply counts, so it depends on what was read and not on when a map is made: a
+    /// recent closed session that a step found has its subagents read at the next one, before newer transcripts.
+    #[test]
+    fn the_subagents_of_a_session_just_found_are_read_next() {
+        let home = std::env::temp_dir().join(format!("asterism-order-test-{}", std::process::id()));
+        let dir = home.join(".claude/projects/-srv-api");
+        fs::create_dir_all(dir.join("new/subagents")).unwrap();
+        let reply = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Done\"}]}}\n";
+        let files = ["new.jsonl", "other.jsonl", "new/subagents/agent-a1.jsonl"].map(|f| dir.join(f));
+        for (f, age) in files.iter().zip([60, 120, 180]) {
+            fs::write(f, reply).unwrap();
+            fs::File::options().write(true).open(f).unwrap().set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        }
+        let mut viz = Visualizer { builds: 1, ..Default::default() };
+        viz.list(&home);
+        assert_eq!(viz.all, files, "newest first");
+        viz.full_scan_step(ms(Some(SystemTime::now())), &mut { reply.len() as u64 });
+        let [new, other, agent] = files;
+        assert_eq!((viz.scanned, &viz.all), (1, &vec![new, agent, other]));
         fs::remove_dir_all(&home).ok();
     }
 
