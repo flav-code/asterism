@@ -358,9 +358,9 @@ impl MachineView {
             .pb(px(16.))
             .children(none)
             .children(owners.into_iter().take(30).map(|o| {
-                let before = self.prev.as_ref().and_then(|p| p.owners.iter().find(|x| x.kind == o.kind && x.name == o.name));
+                let before = self.prev.as_ref().and_then(|p| owner_before(o, &p.owners));
                 let icon = o.bundle.as_ref().and_then(|b| self.icons.get(b).cloned().flatten());
-                let key = format!("o-{}", o.name);
+                let key = owner_key(o);
                 div()
                     .flex()
                     .flex_col()
@@ -896,8 +896,22 @@ impl Render for MachineView {
     }
 }
 
+/// The same owner in the report before: a session by its id (two can have the same title, and a title can change),
+/// any other by its kind and name.
+fn owner_before<'a>(o: &Owner, before: &'a [Owner]) -> Option<&'a Owner> {
+    before.iter().find(|b| b.kind == o.kind && if o.session.is_some() { b.session == o.session } else { b.name == o.name })
+}
+
+/// What the ids of an owner's animations start with. A program can be named like a session's id: the prefixes differ.
+fn owner_key(o: &Owner) -> String {
+    match &o.session {
+        Some(id) => format!("os-{id}"),
+        None => format!("o-{}", o.name),
+    }
+}
+
 /// Whether a number went up, down or stayed about the same since the last report.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Trend {
     Up,
     Down,
@@ -983,8 +997,8 @@ fn metric(icon: IconName, value: String, t: Trend, key: &str, at: u64) -> Div {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's `test` attribute would take the place of `#[test]`.
-    use super::blocks;
-    use asterism_core::attribute::{GroupView, ProcRow, SessionView};
+    use super::{Trend, blocks, cpu_trend, mem_trend, owner_before, owner_key};
+    use asterism_core::attribute::{GroupView, Owner, OwnerKind, ProcRow, SessionView};
 
     fn row(pid: u32, depth: usize, cmd: &str, detached: bool) -> ProcRow {
         ProcRow { pid, depth, cpu: 0., mem: 0, tree_cpu: 0., tree_mem: 0, age: 0, heavy: false, detached, cmd: cmd.into(), what: None }
@@ -1002,6 +1016,38 @@ mod tests {
             mem: 0,
             containers: vec![],
         }
+    }
+
+    #[test]
+    fn a_session_keeps_its_own_trend_whatever_its_title() {
+        let owner = |name: &str, session: Option<&str>, mem: u64, cpu: f32| Owner {
+            kind: if session.is_some() { OwnerKind::Session } else { OwnerKind::App },
+            name: name.into(),
+            session: session.map(Into::into),
+            cpu,
+            mem,
+            procs: 1,
+            bundle: None,
+        };
+        let trends = |before: &[Owner], now: &[Owner]| -> Vec<(Trend, Trend)> {
+            now.iter()
+                .map(|o| {
+                    let b = owner_before(o, before);
+                    (mem_trend(o.mem, b.map(|b| b.mem)), cpu_trend(o.cpu, b.map(|b| b.cpu)))
+                })
+                .collect()
+        };
+        let (flat, up) = ((Trend::Flat, Trend::Flat), (Trend::Up, Trend::Up));
+        // two sessions with the same title, and an app named like one of their ids
+        let report = |title: &str, mem: u64, cpu: f32| {
+            [owner("Fix", Some("a"), 500_000_000, 40.), owner(title, Some("b"), mem, cpu), owner("a", None, 900_000_000, 9.)]
+        };
+        let before = report("Fix", 100_000_000, 2.);
+        assert_eq!(trends(&before, &report("Fix", 100_000_000, 2.)), [flat, flat, flat]);
+        assert_eq!(trends(&before, &report("Fix", 200_000_000, 20.)), [flat, up, flat]);
+        assert_eq!(trends(&before, &report("Another title", 200_000_000, 20.)), [flat, up, flat]);
+        let keys: std::collections::HashSet<String> = before.iter().map(owner_key).collect();
+        assert_eq!(keys.len(), 3);
     }
 
     #[test]
