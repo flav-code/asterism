@@ -647,7 +647,8 @@ impl Visualizer {
 
         for d in desktop {
             let mut n = node(&d.id, NodeKind::Desktop, if d.title.is_empty() { &untitled } else { &d.title }, "");
-            n.project = sessions::project_of(d.origin_cwd.as_deref().or(d.cwd.as_deref()).unwrap_or("?"));
+            let project_of = if d.ssh.is_some() { sessions::project_in_path } else { sessions::project_of };
+            n.project = project_of(d.origin_cwd.as_deref().or(d.cwd.as_deref()).unwrap_or("?"));
             (n.cwd, n.created_at, n.last_at, n.archived) = (d.cwd.clone(), d.created_at, d.last_activity_at, d.archived);
             n.machine = d.ssh.clone().unwrap_or_default();
             n.worktree = d.worktree.clone();
@@ -963,7 +964,8 @@ impl Visualizer {
         self.titles =
             nodes.values().map(|n| (n.id.clone(), Titled { title: n.title.clone(), project: n.project.clone(), kind: n.kind })).collect();
         for n in nodes.values_mut() {
-            n.worktree = n.cwd.as_deref().and_then(sessions::worktree_of).or(n.worktree.take());
+            let worktree_of = if n.machine.is_empty() { sessions::worktree_of } else { sessions::worktree_in_path };
+            n.worktree = n.cwd.as_deref().and_then(worktree_of).or(n.worktree.take());
         }
         // A subagent runs where its session does.
         let machine_of: HashMap<String, String> =
@@ -2037,6 +2039,61 @@ mod tests {
         let kept: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
         assert_eq!(kept["worktrees"][worktree.to_str().unwrap()], "app");
         fs::remove_dir_all(&home).ok();
+    }
+
+    /// A session in this folder, on the machine `ssh` names or here, with the worktree its desktop file gives.
+    fn session_in(folder: &str, ssh: Option<&str>, worktree: Option<&str>) -> DesktopSession {
+        DesktopSession {
+            id: format!("local_{}", ssh.unwrap_or("here")),
+            cwd: Some(folder.into()),
+            ssh: ssh.map(str::to_string),
+            worktree: worktree.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    /// The same path here and on another machine is two folders: git is asked about the one here only.
+    #[test]
+    fn a_folder_of_another_machine_is_not_looked_up_here() {
+        let home = std::env::temp_dir().join(format!("asterism-ssh-test-{}", std::process::id()));
+        for (name, here_first) in [("issue-1", true), ("issue-2", false)] {
+            let dir = home.join("w").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(".git"), format!("gitdir: {}\n", home.join("app/.git/worktrees").join(name).display())).unwrap();
+            let folder = dir.to_str().unwrap();
+            let named = |sessions: &[DesktopSession]| -> Vec<(String, Option<String>)> {
+                let g = Visualizer::default().build(&home, sessions, &[], 1_800_000_000_000);
+                g.nodes.into_iter().map(|n| (n.project, n.worktree)).collect()
+            };
+            let (here, there) = (session_in(folder, None, None), session_in(folder, Some("vps"), None));
+            let (of_here, of_there) = (("app".to_string(), Some(folder.to_string())), (name.to_string(), None));
+            if here_first {
+                assert_eq!(named(&[here, there]), [of_here, of_there]);
+            } else {
+                assert_eq!(named(std::slice::from_ref(&there))[0], of_there);
+                assert!(!sessions::worktrees().contains_key(folder), "nothing is kept of the other machine's folder");
+                assert_eq!(named(&[there, here]), [of_there, of_here]);
+            }
+        }
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn a_session_over_ssh_gets_its_worktree_from_its_path_or_its_file() {
+        let (code, data) = ("/home/me/src/app", "/home/me/.local/share/pitwall");
+        let file = "/home/me/w/fix-x";
+        for (worktree, given, project) in [
+            (format!("{code}/.claude/worktrees/fix-x"), None, "app"),
+            (format!("{data}/worktrees/shop/issue-12"), None, "shop"),
+            (format!("{data}/products/shop/worktrees/api/issue-12"), None, "shop"),
+            (format!("{data}/projects/shop/worktrees/api/issue-12"), None, "shop"),
+            (file.into(), Some(file), "core"),
+        ] {
+            let folder = format!("{worktree}/crates/core");
+            let session = [session_in(&folder, Some("vps"), given)];
+            let g = Visualizer::default().build(Path::new("/nowhere"), &session, &[], 1_800_000_000_000);
+            assert_eq!((g.nodes[0].project.as_str(), g.nodes[0].worktree.as_deref()), (project, Some(worktree.as_str())), "{folder}");
+        }
     }
 
     /// A closed terminal session is on the map from its transcript; an empty one and the desktop app's are not.
