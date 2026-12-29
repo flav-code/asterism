@@ -7,7 +7,7 @@ use crate::running::{self, StartedBy};
 use crate::sessions::{self, Place};
 use crate::text;
 use crate::threads;
-use crate::transcripts::{Move, Sent, Transcript, Transcripts, ms};
+use crate::transcripts::{Move, SavedTranscripts, Sent, Transcript, Transcripts, ms};
 use crate::usage::{self, Biggest, DayKey, Prices, Totals, Usage};
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ const FIRST_READ: u64 = 8 << 20;
 const READ_BUDGET: u64 = 96 << 20;
 /// How long `follow` reads on between two maps, until all was read once.
 pub const MAP_EVERY: Duration = Duration::from_millis(300);
-/// How long it waits between two maps after that, or goes on with a second reading: the map is whole, and to make it
+/// How long it waits between two maps after that, or reads a history of format 1 again: the map is whole, and to make it
 /// lists every file again.
 const STEP_EVERY: Duration = Duration::from_secs(2);
 /// How old an agent process must be to count without a registry file: a session writes its own as it starts, and a
@@ -448,10 +448,12 @@ struct Titled {
     kind: NodeKind,
 }
 
-/// How the history is read and counted, as a number kept with it: a file with another one is read again. Raise it when a
-/// change makes what is saved wrong or incomplete: what `transcripts.rs` or `usage.rs` read, count or keep. Not for new
-/// prices: `Follower::reprice` sees to them. What came from transcripts that are gone is lost each time it goes up.
-const HISTORY_FORMAT: u32 = 1;
+/// How the history is read and counted, as a number kept with it. Raise it when a change makes what is saved wrong or
+/// incomplete: what `transcripts.rs` or `usage.rs` read, count or keep. Not for new prices: `Follower::reprice` sees to
+/// them. A file with a number that `restore` does not take is read again, and what came from transcripts that are gone is
+/// lost: complete the older ones there when that can be done. Format 1 lacks what each reply spent
+/// (`FileTotals::spent`), which `Follower::reprice` reads again when it needs it.
+const HISTORY_FORMAT: u32 = 2;
 
 /// What a `Visualizer` read, as it is kept on disk.
 #[derive(Serialize)]
@@ -464,8 +466,18 @@ struct Save<'a> {
     usage: &'a Usage,
 }
 
-/// A `Save` read back. Any format has what git said of the worktrees, which may be deleted since, and what other machines
-/// said of their sessions, which may be closed since; the rest is parsed only when it has this one.
+/// What git said of the worktrees, which may be deleted since, and what other machines said of their sessions, which may
+/// be closed since: a `Save` of any format has them.
+#[derive(Deserialize)]
+struct SavedByAny {
+    #[serde(default)]
+    worktrees: HashMap<String, String>,
+    #[serde(default)]
+    places: HashMap<String, Place>,
+}
+
+/// A `Save` read back, its long parts only cut out, to be parsed when `restore` takes its format. All are cut out at once:
+/// to go through a large history a second time takes as long as to parse it on several threads.
 #[derive(Deserialize)]
 struct Saved<'a> {
     format: Option<u32>,
@@ -476,8 +488,9 @@ struct Saved<'a> {
     #[serde(default)]
     places: HashMap<String, Place>,
     #[serde(borrow)]
-    transcripts: Option<&'a RawValue>,
-    usage: Option<&'a RawValue>,
+    transcripts: Option<SavedTranscripts<'a>>,
+    #[serde(borrow)]
+    usage: Option<HashMap<&'a str, &'a RawValue>>,
 }
 
 impl Visualizer {
@@ -497,23 +510,29 @@ impl Visualizer {
     }
 
     /// A visualizer that already knows what `save` kept in `path`. It starts from nothing instead when there is no
-    /// such file or when it has another format. A transcript that is gone keeps what it counted: those tokens were
-    /// spent. Gone without a counted reply, it is forgotten: sessions that never answered come and go all day.
+    /// such file or when it has a format it does not know. A transcript that is gone keeps what it counted: those tokens
+    /// were spent. Gone without a counted reply, it is forgotten: sessions that never answered come and go all day.
     #[must_use]
     pub fn restore(path: &Path) -> Visualizer {
         let bytes = fs::read(path).unwrap_or_default();
-        let Ok(saved) = serde_json::from_slice::<Saved>(&bytes) else { return Visualizer::default() };
+        let Ok(saved) = serde_json::from_slice::<Saved>(&bytes) else {
+            if let Ok(any) = serde_json::from_slice::<SavedByAny>(&bytes) {
+                sessions::remember_worktrees(any.worktrees);
+                sessions::remember_places(any.places);
+            }
+            return Visualizer::default();
+        };
         sessions::remember_worktrees(saved.worktrees);
         sessions::remember_places(saved.places);
         // 0.1.25 counted as format 1 does.
         let format = saved.format.or((saved.version.as_deref() == Some("0.1.25")).then_some(1));
-        if format != Some(HISTORY_FORMAT) {
+        if !matches!(format, Some(1 | HISTORY_FORMAT)) {
             return Visualizer::default();
         }
         // Both are long to parse on a large history.
         let (transcripts, usage) = std::thread::scope(|s| {
-            let usage = s.spawn(|| Usage::restore(saved.usage?.get()));
-            let mut transcripts = saved.transcripts.and_then(|t| serde_json::from_str::<Transcripts>(t.get()).ok());
+            let usage = s.spawn(|| Usage::restore(saved.usage?));
+            let mut transcripts = saved.transcripts.and_then(Transcripts::restore);
             if let Some(t) = &mut transcripts {
                 t.files.retain(|f, t| t.tokens.total.n > 0 || f.exists());
             }
@@ -1084,10 +1103,10 @@ pub fn send_again() {
 struct Follower {
     store: DesktopStore,
     viz: Visualizer,
-    /// A second reading of the history with other prices, until it takes the place of `viz`.
-    next: Option<Visualizer>,
-    /// It just did, and is not on disk yet.
-    replaced: bool,
+    /// The transcripts of a history of format 1 that are still to be read again before new prices can be used.
+    to_itemize: Option<Vec<PathBuf>>,
+    /// The dollars were just brought to new prices, and are not on disk yet.
+    repriced: bool,
     /// The map and the usage last sent, and what that usage was made from: the replies counted and how far the
     /// reading was.
     graph: Arc<Graph>,
@@ -1100,45 +1119,40 @@ impl Follower {
         Follower {
             store: DesktopStore::default(),
             viz,
-            next: None,
-            replaced: false,
+            to_itemize: None,
+            repriced: false,
             graph: Arc::default(),
             usage: Arc::default(),
             usage_of: None,
         }
     }
 
-    /// Brings the usage to `prices`: at once when no model counted so far costs another price with them. Else the
-    /// history is read a second time, a step per call, while the usage in place goes on with the prices it has.
-    fn reprice(&mut self, home: &Path, prices: &Prices, now_ms: u64) {
-        if self.viz.usage.same_with(prices) {
-            self.next = None;
-            if self.viz.usage.prices != *prices {
-                (self.viz.usage.prices, self.usage_of) = (prices.clone(), None);
+    /// Brings the usage to `prices`: at once when no model counted so far costs another price with them, else once the
+    /// history was read. One restored from format 1 first has its transcripts read again, for `STEP_EVERY` a call at most, while
+    /// the usage in place goes on with the prices it has. Those that are gone keep the cost they were counted at.
+    fn reprice(&mut self, prices: &Prices) {
+        let viz = &mut self.viz;
+        if viz.usage.same_with(prices) {
+            self.to_itemize = None;
+            if viz.usage.prices != *prices {
+                (viz.usage.prices, self.usage_of) = (prices.clone(), None);
             }
             return;
         }
-        let mut next = self.next.take().filter(|n| n.usage.prices == *prices).unwrap_or_else(|| {
-            let mut n = Visualizer::default();
-            n.usage.prices = prices.clone();
-            n
-        });
-        next.list(home);
-        next.full_scan_step(now_ms, &mut { READ_BUDGET });
-        if next.ready {
-            (self.viz, self.usage_of, self.replaced) = (next, None, true);
-        } else {
-            self.next = Some(next);
+        if !viz.ready {
+            return;
         }
-    }
-
-    /// Goes on with the reading between two maps: the history first, then its second reading.
-    fn read_on(&mut self) {
-        let now = ms(Some(SystemTime::now()));
-        match &mut self.next {
-            Some(next) if self.viz.ready => next.read_on(now, STEP_EVERY),
-            _ => self.viz.read_on(now, MAP_EVERY),
+        // Not longer than the desktop app's sessions, which the next map shows, can wait.
+        let end = Instant::now() + self.store.wait(STEP_EVERY);
+        let files = self.to_itemize.get_or_insert_with(|| viz.transcripts.not_itemized());
+        while let Some(path) = files.pop() {
+            viz.transcripts.itemize(&path);
+            if Instant::now() >= end {
+                return;
+            }
         }
+        viz.usage.reprice(viz.transcripts.files.values_mut().map(|t| (&mut t.tokens, t.agent)), prices);
+        (self.to_itemize, self.usage_of, self.repriced) = (None, None, true);
     }
 
     /// Builds the map from the files under `home` and the processes that run, and counts the usage with `prices` (none:
@@ -1147,7 +1161,7 @@ impl Follower {
         let desktop = self.store.refresh(home);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         if let Some(prices) = prices {
-            self.reprice(home, prices, now);
+            self.reprice(prices);
         }
         let graph = self.viz.build(home, &desktop, procs, now);
         let mut changed = false;
@@ -1191,27 +1205,27 @@ pub fn follow(
             if let Some(path) = cache {
                 fs::remove_file(path).ok();
             }
-            (f.viz, f.next, f.usage_of, kept, kept_at) = (Visualizer::default(), None, None, 0, Instant::now() - SAVE_EVERY);
+            (f.viz, f.to_itemize, f.usage_of, kept, kept_at) = (Visualizer::default(), None, None, 0, Instant::now() - SAVE_EVERY);
         }
         let asked = SEND_AGAIN.swap(false, Ordering::Relaxed);
         let changed = f.step(home, &host.programs(), prices().as_deref());
         if (changed || asked) && !send(f.graph.clone(), f.usage.clone()) {
             break;
         }
-        // A worktree git just named is saved at once: it can be deleted before the next launch. So is a history counted
-        // with other prices: the next launch would read it all again.
-        let (known, replaced) = (sessions::worktrees_known(), std::mem::take(&mut f.replaced));
+        // A worktree git just named is saved at once: it can be deleted before the next launch. So is a history brought
+        // to other prices: the next launch could have to read it all again.
+        let (known, repriced) = (sessions::worktrees_known(), std::mem::take(&mut f.repriced));
         if let Some(path) = cache
             && f.viz.ready
-            && (replaced || known != worktrees || (kept_at.elapsed() >= SAVE_EVERY && f.viz.transcripts.read_bytes() != kept))
+            && (repriced || known != worktrees || (kept_at.elapsed() >= SAVE_EVERY && f.viz.transcripts.read_bytes() != kept))
         {
             f.viz.save(path);
             (kept, kept_at, worktrees) = (f.viz.transcripts.read_bytes(), Instant::now(), known);
         }
-        if f.usage.ready && f.next.is_none() {
+        if !f.usage.ready {
+            f.viz.read_on(ms(Some(SystemTime::now())), MAP_EVERY);
+        } else if f.to_itemize.is_none() {
             std::thread::sleep(f.store.wait(STEP_EVERY));
-        } else {
-            f.read_on();
         }
     }
 }
@@ -1908,13 +1922,14 @@ mod tests {
         assert_eq!(read(&mut fourth).1, 157);
         assert_eq!(progress(&fourth), (late.len() as u64, late.len() as u64));
 
-        // Any app version restores a file of this format, and one of 0.1.25, which had none. Of another format, only
-        // what git said of the worktrees is taken, and saved again.
+        // Any app version restores a file of this format or of format 1, and one of 0.1.25, which had none. Of another
+        // format, only what git said of the worktrees and other machines of their sessions is taken, and saved again.
         let gone = home.join("pitwall/worktrees/shop/api-issue-7").to_str().unwrap().to_string();
         let saved: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
         let known = |format: Option<u32>, version: Option<&str>| {
             let mut s = saved.clone();
             (s["format"], s["version"], s["worktrees"]) = (format.into(), version.into(), serde_json::json!({ &gone: "api" }));
+            s["places"] = serde_json::json!({ format!("local_{format:?}_{version:?}"): { "project": "api" } });
             fs::write(&cache, s.to_string()).unwrap();
             Visualizer::restore(&cache)
         };
@@ -1922,18 +1937,30 @@ mod tests {
         for (format, version, restored) in [
             (Some(HISTORY_FORMAT), None, true),
             (Some(HISTORY_FORMAT), Some("0.0.1"), true),
-            (None, Some("0.1.25"), HISTORY_FORMAT == 1),
+            (Some(1), None, true),
+            (None, Some("0.1.25"), true),
             (None, Some("0.0.1"), false),
             (None, None, false),
             (Some(HISTORY_FORMAT + 1), Some("0.1.25"), false),
         ] {
             assert_eq!(known(format, version).transcripts.read_bytes() > 0, restored, "format {format:?}, version {version:?}");
+            let place = sessions::place_of(&format!("local_{format:?}_{version:?}"));
+            assert_eq!(place.map(|p| p.project).as_deref(), Some("api"), "format {format:?}, version {version:?}");
         }
         let last = known(Some(HISTORY_FORMAT + 1), None);
         assert_eq!(sessions::project_of(&gone), "api");
         assert!(last.save(&cache));
         let kept: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
         assert_eq!(kept["worktrees"][&gone], "api");
+        assert_eq!(kept["places"]["local_Some(1)_None"]["project"], "api");
+        // Also when that format keeps the rest in another way.
+        let other = home.join("pitwall/worktrees/shop/api-issue-8").to_str().unwrap().to_string();
+        let later = serde_json::json!({ "format": HISTORY_FORMAT + 1, "worktrees": { &other: "api" },
+            "places": { "local_other_shape": { "project": "api" } }, "transcripts": [], "usage": 1 });
+        fs::write(&cache, later.to_string()).unwrap();
+        assert_eq!(Visualizer::restore(&cache).transcripts.read_bytes(), 0);
+        assert_eq!(sessions::project_of(&other), "api");
+        assert_eq!(sessions::place_of("local_other_shape").map(|p| p.project).as_deref(), Some("api"));
         fs::remove_dir_all(&home).ok();
     }
 
@@ -1972,7 +1999,8 @@ mod tests {
     }
 
     /// What is saved of a made-up session and its subagent is what `history.json` in the fixtures says. Its format
-    /// number has to go up when that changes: an app that restores an older file would mix two ways to count.
+    /// number has to go up when that changes: an app that restores an older file would mix two ways to count. The fixture
+    /// of each earlier format stays, for the test that restores it.
     #[test]
     fn what_is_saved_only_changes_with_its_format_number() {
         use serde_json::json;
@@ -2044,14 +2072,15 @@ mod tests {
         let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/history.json")).unwrap();
         assert!(
             saved == fixture,
-            "what history.json keeps has changed: raise HISTORY_FORMAT in graph.rs, so that the files already saved are read \
-             again, then make this crates/core/tests/fixtures/history.json, with the new number:\n{saved:#}"
+            "what history.json keeps has changed: raise HISTORY_FORMAT in graph.rs, say in `restore` what becomes of the files \
+             already saved (read again, they lose what deleted transcripts counted), keep the fixture as history-<its \
+             number>.json, then make this crates/core/tests/fixtures/history.json, with the new number:\n{saved:#}"
         );
         fs::remove_dir_all(&home).ok();
     }
 
-    /// Prices that change what was counted are used after a second reading, in steps, and the usage is ready all along;
-    /// those that change nothing are used at once. A history counted with other prices is still a history.
+    /// Prices are used at once for the replies already read, without reading them again. A history counted with other
+    /// prices is still a history.
     #[test]
     fn a_price_that_arrives_counts_for_the_replies_already_read() {
         let home = std::env::temp_dir().join(format!("asterism-prices-test-{}", std::process::id()));
@@ -2064,10 +2093,6 @@ mod tests {
                 + "\n"
         };
         fs::write(dir.join("new.jsonl"), reply("msg_1", "claude-next-9") + &reply("msg_2", "claude-opus-5-5")).unwrap();
-        // Older, so read last, and too big for one step.
-        let old = dir.join("old.jsonl");
-        fs::write(&old, "{\"type\":\"system\"}\n".repeat(READ_BUDGET as usize / 18)).unwrap();
-        fs::File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
         // The list of a day, with the output price it gives the new model (none: the list lacks it).
         let prices = |date: &str, next: Option<f64>| {
             let row = |o: f64| serde_json::json!({ "litellm_provider": "anthropic", "input_cost_per_token": 1e-6, "output_cost_per_token": o, "cache_read_input_token_cost": 1e-7 });
@@ -2085,42 +2110,30 @@ mod tests {
             f.step(&home, &[], None);
         }
         assert_eq!(says(&f), (true, 20.0, 1, Prices::default().date));
-        let read = f.viz.transcripts.read_bytes();
 
-        // Nothing counted costs another price: only the date changes, and nothing is read again.
+        // Nothing counted costs another price: only the date changes.
         assert!(f.step(&home, &[], Some(&prices("2026-12-22", None))));
-        assert_eq!((says(&f), f.next.is_none()), ((true, 20.0, 1, "2026-12-22".into()), true));
+        assert_eq!((says(&f), f.repriced), ((true, 20.0, 1, "2026-12-22".into()), false));
         assert!(!f.step(&home, &[], Some(&prices("2026-12-22", None))), "nothing new");
 
-        // The model gets its price: the usage in place stays, and goes on counting, until all was read again.
+        // The model gets its price, and what is read from then on counts with the new prices too.
         let priced = prices("2026-12-23", Some(3e-6));
         fs::write(dir.join("late.jsonl"), reply("msg_3", "claude-opus-5-5")).unwrap();
         f.step(&home, &[], Some(&priced));
-        assert_eq!((says(&f), f.next.is_some()), ((true, 40.0, 1, "2026-12-22".into()), true));
-        let mut steps = 0;
-        while !f.replaced {
-            let before = says(&f);
-            assert!(before.0 && before.3 == "2026-12-22" && steps < 20, "{before:?} at step {steps}");
-            f.step(&home, &[], Some(&priced));
-            steps += 1;
-        }
-        assert_eq!((says(&f), f.next.is_none()), ((true, 43.0, 0, "2026-12-23".into()), true));
-        assert_eq!(f.graph.nodes.len(), 2, "the map is whole at once: {:?}", f.graph.nodes);
-        assert!(f.viz.transcripts.read_bytes() > read);
+        assert_eq!((says(&f), f.repriced), ((true, 43.0, 0, "2026-12-23".into()), true));
+        assert_eq!(f.graph.nodes.len(), 2, "{:?}", f.graph.nodes);
 
-        // Kept as it was counted: the same prices read nothing again, others do.
+        // Kept as it was counted, and brought to other prices once what the transcripts gained since was read.
         assert!(f.viz.save(&cache));
         let mut f = Follower::new(Visualizer::restore(&cache));
         assert_eq!(f.viz.usage.prices, priced);
         f.step(&home, &[], Some(&priced));
-        assert_eq!((says(&f), f.next.is_none()), ((true, 43.0, 0, "2026-12-23".into()), true));
+        assert_eq!((says(&f), f.repriced), ((true, 43.0, 0, "2026-12-23".into()), false));
         let mut f = Follower::new(Visualizer::restore(&cache));
         let dearer = prices("2026-12-24", Some(4e-6));
         f.step(&home, &[], Some(&dearer));
-        assert_eq!(says(&f), (true, 43.0, 0, "2026-12-23".into()), "what it was counted with, until the reading is over");
-        while f.next.is_some() {
-            f.step(&home, &[], Some(&dearer));
-        }
+        assert_eq!(says(&f), (true, 43.0, 0, "2026-12-23".into()));
+        f.step(&home, &[], Some(&dearer));
         assert_eq!(says(&f), (true, 44.0, 0, "2026-12-24".into()));
 
         // `follow` puts the new count on disk as soon as it is there, before the next map.
@@ -2135,6 +2148,112 @@ mod tests {
             counted < 2
         });
         assert_eq!(Visualizer::restore(&cache).usage.prices, *given);
+        fs::remove_dir_all(&home).ok();
+    }
+
+    /// A new price keeps what a deleted transcript counted, once, whether a fork copied its replies or not, whether the
+    /// history was just read, restored, or restored from format 1. Those that are there get the new price. So does the
+    /// deleted one, but in a history of format 1: it does not say what its replies spent.
+    #[test]
+    fn a_new_price_keeps_what_deleted_transcripts_counted() {
+        let home = std::env::temp_dir().join(format!("asterism-gone-price-test-{}", std::process::id()));
+        let (dir, cache) = (home.join(".claude/projects/-srv-api"), home.join("history.json"));
+        // A million output tokens of a model at 1 $, then 3 $.
+        let reply = |id: &str, at: &str| {
+            serde_json::json!({ "type": "assistant", "timestamp": format!("2026-11-08T{at}:00Z"),
+                "message": { "id": id, "model": "claude-next-9", "usage": { "output_tokens": 1_000_000 }, "content": [{ "type": "text", "text": "Done" }] } })
+            .to_string()
+                + "\n"
+        };
+        let prices = |date: &str, o: f64| {
+            let row = serde_json::json!({ "litellm_provider": "anthropic", "input_cost_per_token": 1e-6, "output_cost_per_token": o, "cache_read_input_token_cost": 1e-7 });
+            Prices::from_list(&serde_json::json!({ "claude-next-9": row }), date).unwrap()
+        };
+        let (old, new) = (prices("2026-12-22", 1e-6), prices("2026-12-23", 3e-6));
+        // Tokens in millions, replies and dollars, over the days, then the hours, then of each session.
+        let says = |f: &Follower| {
+            let sum = |rows: &[DayRow]| rows.iter().fold((0, 0, 0.0), |x, d| (x.0 + d.t.o / 1_000_000, x.1 + d.t.n, x.2 + d.t.usd));
+            let mut sessions: Vec<_> = f
+                .usage
+                .sessions
+                .iter()
+                .map(|s| {
+                    let x = s.days.values().fold((0.0, 0.0), |x, d| (x.0 + d[0] / 1e6, x.1 + d[1]));
+                    (s.id.clone(), x.0, x.1)
+                })
+                .collect();
+            sessions.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(sum(&f.usage.days), sum(&f.usage.hours));
+            (sum(&f.usage.days), sessions)
+        };
+        let read = |f: &mut Follower, prices: &Prices| {
+            for _ in 0..3 {
+                f.step(&home, &[], Some(prices));
+            }
+            assert!(f.usage.ready && f.usage.prices_date == prices.date && f.to_itemize.is_none());
+        };
+
+        for (kept, gone_usd) in [("read", 9.0), ("restored", 9.0), ("restored from format 1", 3.0)] {
+            fs::create_dir_all(&dir).unwrap();
+            let copied = reply("msg_1", "10:01") + &reply("msg_2", "10:59") + &reply("msg_3", "12:01");
+            fs::write(dir.join("gone.jsonl"), &copied).unwrap();
+            fs::write(dir.join("other.jsonl"), reply("msg_4", "12:01")).unwrap();
+            let mut f = Follower::new(Visualizer::default());
+            read(&mut f, &old);
+            // The fork's own replies start in the hour of the last one it copied.
+            fs::write(dir.join("fork.jsonl"), copied + &reply("msg_5", "12:02") + &reply("msg_6", "14:00")).unwrap();
+            read(&mut f, &old);
+            let session = |id: &str, tokens: f64, usd: f64| (format!("cli:{id}"), tokens, usd);
+            assert_eq!(says(&f), ((6, 6, 6.0), vec![session("fork", 2.0, 2.0), session("gone", 3.0, 3.0), session("other", 1.0, 1.0)]));
+
+            fs::remove_file(dir.join("gone.jsonl")).unwrap();
+            if kept != "read" {
+                assert!(f.viz.save(&cache));
+                let mut saved: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+                if kept != "restored" {
+                    saved["format"] = 1.into();
+                    for t in saved["transcripts"]["files"].as_object_mut().unwrap().values_mut() {
+                        assert!(t["tokens"].as_object_mut().unwrap().remove("spent").is_some());
+                    }
+                }
+                fs::write(&cache, saved.to_string()).unwrap();
+                f = Follower::new(Visualizer::restore(&cache));
+            }
+            read(&mut f, &new);
+            let sessions = vec![session("fork", 2.0, 6.0), session("gone", 3.0, gone_usd), session("other", 1.0, 3.0)];
+            assert_eq!(says(&f), ((6, 6, 9.0 + gone_usd), sessions.clone()), "{kept}");
+
+            // Counted from nothing, as after a reset, only what is there counts: the copies are the fork's then.
+            let mut again = Follower::new(Visualizer::default());
+            read(&mut again, &new);
+            assert_eq!(says(&again), ((6, 6, 18.0), vec![session("fork", 5.0, 15.0), session("other", 1.0, 3.0)]));
+            fs::remove_dir_all(&home).ok();
+        }
+    }
+
+    /// A file that an app of format 1 wrote is restored whole, with its transcripts gone, and new prices lose nothing.
+    #[test]
+    fn a_history_of_format_1_is_restored() {
+        let home = std::env::temp_dir().join(format!("asterism-format-1-test-{}", std::process::id()));
+        let cache = home.join("history.json");
+        fs::create_dir_all(&home).unwrap();
+        let file = include_str!("../tests/fixtures/history-1.json").replace("<hour>", "2026-11-08T12").replace("<day>", "2026-11-08");
+        fs::write(&cache, file).unwrap();
+        let mut f = Follower::new(Visualizer::restore(&cache));
+        f.step(&home, &[], None);
+        let total = |f: &Follower| {
+            let mut all = Totals::default();
+            f.usage.days.iter().for_each(|d| all.add(&d.t));
+            (all, f.usage.sessions.len(), f.usage.unpriced.clone())
+        };
+        let before = total(&f);
+        assert_eq!((before.0.n, before.0.all(), before.0.usd, before.1), (2, 10_500_005, 150.0, 1));
+        let row = serde_json::json!({ "litellm_provider": "anthropic", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6, "cache_read_input_token_cost": 1e-6 });
+        let new = Prices::from_list(&serde_json::json!({ "claude-test-1": row, "claude-next-9": row }), "2026-12-23").unwrap();
+        for _ in 0..2 {
+            f.step(&home, &[], Some(&new));
+        }
+        assert_eq!((total(&f), f.usage.prices_date.as_str()), (before, "2026-12-23"));
         fs::remove_dir_all(&home).ok();
     }
 
