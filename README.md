@@ -115,7 +115,8 @@ It shows:
   app's session files, and each transcript (a closed terminal session is only there: its first prompt titles it). These formats are internal and undocumented: they are only
   read, unknown fields are ignored and missing files are fine.
 - **Projects** are named after the session's folder. In a git worktree, it is the repository's name, read from the
-  worktree's `.git` file and kept once the worktree is deleted.
+  worktree's `.git` file and kept once the worktree is deleted. For a session the desktop app reaches over SSH, that
+  machine says it when it is added in the settings, and the name is kept once the session ends; else its path does.
 - **Pieces of work:** on the map, the sessions of one project that work on the same issue share a bubble, which says
   how many they are; a click unfolds it, another folds it. The issue comes from the session's name, as in
   `pitwall #12 Builder · …`; a session whose name gives none goes with those of its worktree. The project menu turns
@@ -144,7 +145,7 @@ the built-in ones. When `cswap` is installed, Asterism runs `cswap list --json` 
 limits. It runs no other `cswap` command and reads no credential itself, but `cswap` may ask the provider for each
 account's usage, and renew a sign-in that expired to do so. `ASTERISM_NO_ACCOUNTS=1` turns it off.
 What Asterism read of your history (totals per
-day and model, each session's title and latest move, each worktree's repository) is kept in `history.json` next to its settings, so the next
+day and model, each session's title and latest move, each worktree's repository, the project and worktree of the sessions reached over SSH) is kept in `history.json` next to its settings, so the next
 launch reads only what is new, and transcripts deleted since still count: delete it and the history is read again,
 without them. An update that waits for your click is kept
 there too, in `updates`, and removed by a later launch. Other machines you add

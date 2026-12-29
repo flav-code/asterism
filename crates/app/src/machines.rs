@@ -6,6 +6,7 @@
 use crate::settings::Machine;
 use asterism_core::graph::{self, Graph, UsageView};
 use asterism_core::remote::{Frame, Mirror};
+use asterism_core::sessions::places_learned;
 use rust_i18n::t;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -154,13 +155,16 @@ fn set(name: &str, f: impl FnOnce(&mut Remote)) {
 }
 
 /// This computer's map and usage with the other machines'. The usage stays the same `Arc` while nothing in it
-/// changed, so the usage tab computes it again only when it must.
+/// changed, so the usage tab computes it again only when it must. Without a machine to add, the sessions the desktop app
+/// reaches over SSH still have the names their machines gave them.
 pub fn merged(g: Arc<Graph>, u: Arc<UsageView>) -> (Arc<Graph>, Arc<UsageView>) {
     /// The last merged usage, and the usages it was made of. Held, not only their addresses: a new usage could be
     /// given the address of one that is gone.
     #[derive(Default)]
     struct Merged {
         made_of: Vec<Arc<UsageView>>,
+        /// What `places_learned` said then.
+        places: usize,
         usage: Option<Arc<UsageView>>,
     }
     static USAGE: LazyLock<Mutex<Merged>> = LazyLock::new(Default::default);
@@ -169,16 +173,20 @@ pub fn merged(g: Arc<Graph>, u: Arc<UsageView>) -> (Arc<Graph>, Arc<UsageView>) 
     names.sort();
     let graphs: Vec<(&str, &Graph)> = names.iter().filter_map(|n| Some((n.as_str(), &**remotes[*n].graph.as_ref()?))).collect();
     let usages: Vec<&Arc<UsageView>> = names.iter().filter_map(|n| remotes[*n].usage.as_ref()).collect();
-    let g = if graphs.is_empty() { g } else { Arc::new(graph::merge_graphs(&g, &graphs)) };
-    if usages.is_empty() {
+    let alone = graphs.is_empty() && g.nodes.iter().all(|n| n.machine.is_empty());
+    let g = if alone { g } else { Arc::new(graph::merge_graphs(&g, &graphs)) };
+    let places = places_learned();
+    if usages.is_empty() && places == 0 {
         return (g, u);
     }
     let made_of: Vec<Arc<UsageView>> = std::iter::once(&u).chain(usages).cloned().collect();
     let mut cache = locked(&USAGE);
-    let same = cache.made_of.len() == made_of.len() && cache.made_of.iter().zip(&made_of).all(|(a, b)| Arc::ptr_eq(a, b));
+    let same = cache.places == places
+        && cache.made_of.len() == made_of.len()
+        && cache.made_of.iter().zip(&made_of).all(|(a, b)| Arc::ptr_eq(a, b));
     if !same || cache.usage.is_none() {
         let others: Vec<&UsageView> = made_of[1..].iter().map(|u| &**u).collect();
-        *cache = Merged { usage: Some(Arc::new(graph::merge_usage(&u, &others))), made_of };
+        *cache = Merged { usage: Some(Arc::new(graph::merge_usage(&u, &others))), places, made_of };
     }
     (g, cache.usage.clone().expect("set above"))
 }
