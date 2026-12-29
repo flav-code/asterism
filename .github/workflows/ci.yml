@@ -33,6 +33,6 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all --check
       - name: Lint
-        run: cargo clippy ${{ env.SCOPE }} --all-targets -- -D warnings
+        run: cargo clippy --locked ${{ env.SCOPE }} --all-targets -- -D warnings
       - name: Test
-        run: cargo test ${{ env.SCOPE }}
+        run: cargo test --locked ${{ env.SCOPE }}
