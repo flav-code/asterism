@@ -107,6 +107,9 @@ pub struct VmView {
 #[derive(Debug, Serialize)]
 pub struct SessionView {
     pub id: String,
+    /// The desktop app's own id for it, which names it on the map.
+    #[serde(skip)]
+    pub host_id: Option<String>,
     pub title: String,
     pub project: String,
     pub kind: String,
@@ -634,6 +637,7 @@ pub fn attribute(inp: Inputs) -> Report {
         let project = meta.map(|s| s.project.clone()).filter(|p| !p.is_empty()).unwrap_or_else(|| crate::sessions::project_of(&cwd));
         views.push(SessionView {
             id: meta.map_or_else(|| format!("pid:{}", root.pid), |s| s.id.clone()),
+            host_id: meta.and_then(|s| s.host_id.clone()),
             title: meta.map(|s| s.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| format!("claude · {project}")),
             project,
             kind: meta.map_or_else(|| "cli".into(), |s| s.kind.clone()),
