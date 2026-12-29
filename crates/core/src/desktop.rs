@@ -7,7 +7,8 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 const DESKTOP_APP_PREFIX: &str = "Claude";
 
@@ -186,10 +187,28 @@ struct File {
     used: Map<String, Value>,
 }
 
-#[derive(Default)]
+/// How long a look at the disk serves the other readers too. Shorter than the 2 s between two reads of any of them, so
+/// that one who reads alone looks each time.
+const SHARED_FOR: Duration = Duration::from_secs(1);
+
+/// One reader of the sessions of one `home`. Its clones are other readers of the same files, on other threads if need
+/// be: what one of them listed and decoded serves them all.
+#[derive(Clone, Default)]
 pub struct DesktopStore {
+    files: Arc<Mutex<Files>>,
+    /// How old the look at the disk that last served this reader was.
+    age: Duration,
+}
+
+#[derive(Default)]
+struct Files {
     /// By path: the sessions come in the same order each time.
-    files: BTreeMap<PathBuf, Decoded>,
+    known: BTreeMap<PathBuf, Decoded>,
+    /// When the disk was last looked at.
+    looked: Option<Instant>,
+    /// How many decodings there were, for the test of two readers.
+    #[cfg(all(test, not(windows)))]
+    decoded: usize,
 }
 
 /// A session file as it was last decoded: read again only when its date or size changes.
@@ -201,32 +220,99 @@ struct Decoded {
 }
 
 impl DesktopStore {
-    /// Brings every file up to date (decoding only the changed ones) and returns all sessions.
+    /// All sessions, once every file is up to date. Waits for another reader that is at it, and looks at the disk only if
+    /// none just did.
     pub fn refresh(&mut self, home: &Path) -> Vec<DesktopSession> {
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        let age = files.looked.map(|t| t.elapsed()).filter(|age| *age < SHARED_FOR);
+        if age.is_none() {
+            files.look(home);
+        }
+        self.age = age.unwrap_or_default();
+        files.known.values().filter_map(|d| d.session.clone()).collect()
+    }
+
+    /// How long to sleep before the next `refresh`, to have one `every` so often: less when the last one gave what another
+    /// reader had found a while before, so that no change is seen later than by a reader alone.
+    pub fn wait(&self, every: Duration) -> Duration {
+        every.saturating_sub(self.age)
+    }
+}
+
+impl Files {
+    /// Lists the files and decodes those that changed.
+    fn look(&mut self, home: &Path) {
+        let looked = Instant::now();
         let (mut seen, mut changed) = (HashSet::new(), Vec::new());
         for (f, profile) in files(home) {
             let Ok(md) = fs::metadata(&f) else { continue };
             let modified = md.modified().ok();
-            let unchanged = self.files.get(&f).is_some_and(|d| d.modified == modified && d.size == md.len());
+            let unchanged = self.known.get(&f).is_some_and(|d| d.modified == modified && d.size == md.len());
             if !unchanged {
                 changed.push((f.clone(), profile, modified, md.len()));
             }
             seen.insert(f);
         }
         // At launch that is all of them, and the first map waits for them.
-        self.files.extend(threads::each(threads::most(), &changed, |(f, profile, modified, size)| {
+        self.known.extend(threads::each(threads::most(), &changed, |(f, profile, modified, size)| {
             let read = fs::read(f).ok().and_then(|b| serde_json::from_slice::<File>(&b).ok());
             let session = read.and_then(|f| parse(&Value::Object(f.used), profile));
             (f.clone(), Decoded { modified: *modified, size: *size, session })
         }));
-        self.files.retain(|f, _| seen.contains(f));
-        self.files.values().filter_map(|d| d.session.clone()).collect()
+        self.known.retain(|f, _| seen.contains(f));
+        self.looked = Some(looked);
+        #[cfg(all(test, not(windows)))]
+        {
+            self.decoded += changed.len();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As if the last look at the disk was too long ago to serve anyone.
+    #[cfg(not(windows))]
+    fn later(store: &DesktopStore) {
+        store.files.lock().unwrap().looked = None;
+    }
+
+    #[test]
+    #[cfg(not(windows))] // the app's folder comes from the environment there, not from `home`
+    fn two_readers_have_each_file_decoded_once() {
+        let home = std::env::temp_dir().join(format!("asterism-readers-test-{}", std::process::id()));
+        let dir = app_data_dirs(&home).remove(0).join("Claude/claude-code-sessions/a/b");
+        fs::create_dir_all(&dir).unwrap();
+        let write = |i: usize, title: &str| {
+            let text = serde_json::json!({ "sessionId": format!("local_{i}"), "title": title }).to_string();
+            fs::write(dir.join(format!("local_{i}.json")), text).unwrap();
+        };
+        (0..50).for_each(|i| write(i, "First"));
+        let mut map = DesktopStore::default();
+        let mut machine = map.clone();
+        let titles = |r: &mut DesktopStore| r.refresh(&home).into_iter().map(|d| d.title).collect::<Vec<_>>();
+        let decoded = |r: &DesktopStore| r.files.lock().unwrap().decoded;
+
+        // At the same moment, as at launch.
+        let (a, b) = std::thread::scope(|s| {
+            let other = s.spawn(|| titles(&mut machine));
+            (titles(&mut map), other.join().unwrap())
+        });
+        assert_eq!((a, b), (vec!["First".to_string(); 50], vec!["First".to_string(); 50]));
+        assert_eq!(decoded(&map), 50);
+
+        write(0, "Changed");
+        later(&map);
+        assert_eq!((titles(&mut machine)[0].as_str(), decoded(&map)), ("Changed", 51));
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!((titles(&mut map)[0].as_str(), decoded(&map)), ("Changed", 51));
+        // The one served by the other's look comes back when that look is 2 s old, not 2 s from now.
+        let every = Duration::from_secs(2);
+        assert_eq!(machine.wait(every), every);
+        assert!(map.wait(every) <= every - Duration::from_millis(20) && map.wait(every) > every - SHARED_FOR);
+        fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn names_the_ssh_machine() {
@@ -289,11 +375,16 @@ mod tests {
         assert_eq!(on_map, alone.iter().map(|d| (d.id.as_str(), projects[&d.id])).collect::<Vec<_>>());
 
         // Later, only a file that changed is decoded: this one is known by another title than the one it holds.
-        let (path, known) = store.files.iter_mut().find(|(_, d)| d.session.is_some()).unwrap();
-        known.session.as_mut().unwrap().title = "Known".into();
-        let (path, text) = (path.clone(), fs::read_to_string(path).unwrap());
+        let path = {
+            let mut files = store.files.lock().unwrap();
+            let (path, known) = files.known.iter_mut().find(|(_, d)| d.session.is_some()).unwrap();
+            known.session.as_mut().unwrap().title = "Known".into();
+            path.clone()
+        };
+        later(&store);
         assert_eq!(store.refresh(&home)[0].title, "Known");
-        fs::write(&path, text.replace("Session", "Changed session")).unwrap();
+        fs::write(&path, fs::read_to_string(&path).unwrap().replace("Session", "Changed session")).unwrap();
+        later(&store);
         assert!(store.refresh(&home)[0].title.starts_with("Changed"));
         fs::remove_dir_all(&home).unwrap();
     }
