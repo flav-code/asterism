@@ -336,10 +336,7 @@ mod pairs {
 pub struct Usage {
     /// What its dollars were counted with.
     pub prices: Prices,
-    /// The replies and the tool calls counted. `restore` takes these two from the JSON itself.
-    #[serde(skip_deserializing)]
     seen: HashSet<String>,
-    #[serde(skip_deserializing)]
     tool_ids: HashSet<String>,
     #[serde(with = "pairs")]
     pub day: HashMap<DayKey, Totals>,
@@ -387,18 +384,13 @@ impl Usage {
     /// Reads back a usage kept as JSON; none when it is not one. The ids are nearly all of it, two million on a large
     /// history: each kind is parsed on its own thread.
     pub(crate) fn restore(json: &str) -> Option<Usage> {
-        #[derive(Deserialize)]
-        struct Ids<'a> {
-            #[serde(borrow)]
-            seen: &'a RawValue,
-            #[serde(borrow)]
-            tool_ids: &'a RawValue,
-        }
-        let ids: Ids = serde_json::from_str(json).ok()?;
+        let mut parts: HashMap<&str, &RawValue> = serde_json::from_str(json).ok()?;
+        let none = serde_json::from_str("[]").ok()?;
+        let (seen, tool_ids) = (parts.insert("seen", none)?, parts.insert("tool_ids", none)?);
         let set = |raw: &RawValue| Some(serde_json::from_str::<Vec<String>>(raw.get()).ok()?.into_iter().collect::<HashSet<_>>());
         std::thread::scope(|s| {
-            let (seen, tool_ids) = (s.spawn(|| set(ids.seen)), s.spawn(|| set(ids.tool_ids)));
-            let rest = serde_json::from_str::<Usage>(json);
+            let (seen, tool_ids) = (s.spawn(|| set(seen)), s.spawn(|| set(tool_ids)));
+            let rest = serde_json::to_string(&parts).and_then(|rest| serde_json::from_str::<Usage>(&rest));
             Some(Usage { seen: seen.join().ok()??, tool_ids: tool_ids.join().ok()??, ..rest.ok()? })
         })
     }
