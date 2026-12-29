@@ -144,9 +144,8 @@ impl Projects {
 
     fn worktree(&mut self, cwd: &str) -> Option<String> {
         self.name(cwd); // asks git, once
-        let folder = folder_of(cwd);
-        let by_git = || folder.ancestors().filter(|d| d.to_str().is_some_and(|d| self.by_git.contains_key(d))).last();
-        worktree_in_path(folder).or_else(by_git).map(|d| d.to_string_lossy().into_owned())
+        let by_git = || folder_of(cwd).ancestors().filter_map(Path::to_str).filter(|d| self.by_git.contains_key(*d)).last();
+        worktree_in_path(cwd).or_else(|| by_git().map(str::to_string))
     }
 
     /// What git says now wins over what it said then.
@@ -202,8 +201,8 @@ fn git_in(dir: &Path) -> Option<Option<String>> {
 
 /// The project as the path alone tells it: the folder's name, or the repository's under `.claude/worktrees`, or the
 /// product's in pitwall's data folder (`pitwall`, or one per product), which holds `worktrees/<product>/<worktree>`
-/// and `runs/<run>/…`.
-fn project_in_path(cwd: &str) -> String {
+/// and `runs/<run>/…`. All there is to say of a folder on another machine: the same path here is another folder.
+pub(crate) fn project_in_path(cwd: &str) -> String {
     let parts: Vec<&str> = cwd.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
     let project = (0..parts.len()).find_map(|i| match parts[i..] {
         [project, ".claude", "worktrees", ..]
@@ -217,8 +216,8 @@ fn project_in_path(cwd: &str) -> String {
 
 /// The worktree that holds this folder as the path alone tells it: the same folders as in `project_in_path`, without
 /// pitwall's `runs`.
-fn worktree_in_path(folder: &Path) -> Option<&Path> {
-    folder.ancestors().find(|dir| {
+pub(crate) fn worktree_in_path(cwd: &str) -> Option<String> {
+    let worktree = folder_of(cwd).ancestors().find(|dir| {
         let parts: Vec<&str> = dir.iter().rev().filter_map(|p| p.to_str()).collect();
         matches!(
             parts[..],
@@ -226,7 +225,8 @@ fn worktree_in_path(folder: &Path) -> Option<&Path> {
                 | [_, _, "worktrees", "pitwall", ..]
                 | [_, _, "worktrees", _, "products" | "projects", "pitwall", ..]
         )
-    })
+    })?;
+    Some(worktree.to_string_lossy().into_owned())
 }
 
 const RECENT_MS: u64 = 2 * 86_400_000;
@@ -239,7 +239,8 @@ pub struct SessionReader {
 
 impl SessionReader {
     /// Every session that may be running: the live registry's, then desktop sessions active in the last two days
-    /// that it doesn't list (their process can still be found by its folder and start time).
+    /// that it doesn't list (their process can still be found by its folder and start time). Not those that run on
+    /// another machine.
     pub fn read(&mut self, home: &Path, desktop: &[DesktopSession], now_ms: u64) -> Vec<SessionMeta> {
         let registry: Vec<Value> = dir_entries(&home.join(".claude/sessions")).filter_map(|f| read_json(&f)).collect();
         let mut out = merge(desktop, &registry, now_ms);
@@ -278,7 +279,7 @@ fn merge(desktop: &[DesktopSession], registry: &[Value], now_ms: u64) -> Vec<Ses
 
     for d in desktop {
         let Some(id) = d.cli.clone() else { continue };
-        if now_ms.saturating_sub(d.last_activity_at) >= RECENT_MS || d.archived || out.iter().any(|s| s.id == id) {
+        if d.ssh.is_some() || now_ms.saturating_sub(d.last_activity_at) >= RECENT_MS || d.archived || out.iter().any(|s| s.id == id) {
             continue;
         }
         let mut s = meta(Some(d), None);
@@ -494,6 +495,19 @@ mod tests {
         for folder in ["/home/me/src/app", "/home/me/worktrees/shop", "?", "", &format!("{data}/products/shop/runs/0c7cadea/code")] {
             assert_eq!(worktree_of(folder), None, "{folder}");
         }
+    }
+
+    #[test]
+    fn a_session_on_another_machine_does_not_run_here() {
+        let session = |id: &str, ssh: Option<&str>| DesktopSession {
+            id: format!("local_{id}"),
+            cli: Some(id.into()),
+            cwd: Some("/home/me/src/app".into()),
+            ssh: ssh.map(str::to_string),
+            ..Default::default()
+        };
+        let found = merge(&[session("there", Some("vps")), session("here", None)], &[], 0);
+        assert_eq!(found.iter().map(|s| (s.id.as_str(), s.project.as_str())).collect::<Vec<_>>(), [("here", "app")]);
     }
 
     #[test]
