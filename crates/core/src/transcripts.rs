@@ -211,7 +211,8 @@ impl What {
     }
 }
 
-fn handle(st: &mut Transcript, line: &str, usage: &mut Usage, now_ms: u64) {
+/// Takes from a `user` line what the first prompt says, until there is one.
+fn asked(st: &mut Transcript, line: &str) {
     if st.prompt.is_none()
         && line.contains("\"type\":\"user\"")
         && let Ok(j) = serde_json::from_str::<Value>(line)
@@ -230,6 +231,10 @@ fn handle(st: &mut Transcript, line: &str, usage: &mut Usage, now_ms: u64) {
         // Tags are the app's own lines (a command's output, a scheduled task), not what someone asked.
         st.prompt = text.filter(|t| !t.trim().is_empty() && !t.trim_start().starts_with('<')).map(plain);
     }
+}
+
+fn handle(st: &mut Transcript, line: &str, usage: &mut Usage, now_ms: u64) {
+    asked(st, line);
     if let Some(what) = parse(line, &usage.prices) {
         what.count(st, usage, now_ms);
     } else if !st.pending.is_empty() && line.contains("\"tool_result\"") {
@@ -322,6 +327,7 @@ impl Chunk {
     fn count(self, st: &mut Transcript, usage: &mut Usage, now_ms: u64) {
         let end = self.data.len();
         let mut from = 0;
+        // The last one stands for the end.
         for (at, what) in self.found.into_iter().map(|(at, what)| (at, Some(what))).chain([(end..end, None)]) {
             for (_, line) in lines(&self.data[from..at.start]) {
                 // Nothing else in them is used.
@@ -332,6 +338,10 @@ impl Chunk {
             }
             from = at.end;
             if let Some(what) = what {
+                // A prompt's line can hold another kind of line in a nested object.
+                if st.prompt.is_none() {
+                    asked(st, &String::from_utf8_lossy(&self.data[at]));
+                }
                 what.count(st, usage, now_ms);
             }
         }
@@ -419,12 +429,13 @@ impl Transcripts {
                     (*budget, file) = (*budget - (to - from), Some((to, end)));
                 }
                 let Some((path, from, to, chunk)) = ahead.pop_front() else { return done };
-                // One that can't be read leaves the rest of its file for later.
-                if let Ok(Some(chunk)) = chunk.recv()
-                    && let Some(st) = self.files.get_mut(path).filter(|st| st.offset == from)
-                {
+                // None when a part before this one could not be read.
+                let Some(st) = self.files.get_mut(path).filter(|st| st.offset == from) else { continue };
+                if let Ok(Some(chunk)) = chunk.recv() {
                     st.offset = to;
                     chunk.count(st, usage, now_ms);
+                } else {
+                    st.size = st.offset; // done with until `look` sees it again, or the next call would stop here too
                 }
             }
         })
@@ -451,6 +462,45 @@ mod tests {
         budget = u64::MAX;
         assert_eq!(t.read(&paths, &mut usage, 0, &mut budget), 1);
         assert!(t.files[&paths[0]].complete());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// One that is gone since it was looked at, with more to read than a step may, does not hold up those after it.
+    #[test]
+    fn a_transcript_that_cannot_be_read_is_passed_over() {
+        let dir = std::env::temp_dir().join(format!("mdb-gone-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = ["gone.jsonl", "there.jsonl"].map(|f| dir.join(f));
+        fs::File::create(&paths[0]).unwrap().set_len(4 * CHUNK).unwrap();
+        fs::write(&paths[1], "{}\n").unwrap();
+        let (mut t, mut usage) = (Transcripts::default(), Usage::default());
+        for path in &paths {
+            t.look(path, &fs::metadata(path).unwrap());
+        }
+        fs::remove_file(&paths[0]).unwrap();
+        t.read(&paths, &mut usage, 0, &mut { 2 * CHUNK });
+        assert_eq!(t.read(&paths, &mut usage, 0, &mut { 2 * CHUNK }), 2);
+        assert_eq!((t.files[&paths[0]].offset, t.files[&paths[1]].offset), (0, 3));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What the first prompt's line says is taken whatever other lines it holds in a nested object.
+    #[test]
+    fn a_prompt_that_holds_another_line() {
+        let dir = std::env::temp_dir().join(format!("mdb-nested-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (mut t, mut usage) = (Transcripts::default(), Usage::default());
+        for kind in ["assistant", "custom-title"] {
+            let path = dir.join(format!("{kind}.jsonl"));
+            let line = serde_json::json!({ "type": "user", "cwd": "/srv/api", "entrypoint": "cli", "timestamp": "2026-10-31T01:00:00Z",
+                "message": { "content": "Fix it" }, "from": { "type": kind, "customTitle": "No" } });
+            fs::write(&path, format!("{line}\n")).unwrap();
+            t.look(&path, &fs::metadata(&path).unwrap());
+            t.read(std::slice::from_ref(&path), &mut usage, 0, &mut { u64::MAX });
+            let st = &t.files[&path];
+            let said = (st.prompt.as_deref(), st.cwd.as_deref(), st.entrypoint.as_deref(), st.started > 0, st.title.as_deref());
+            assert_eq!(said, (Some("Fix it"), Some("/srv/api"), Some("cli"), true, None), "{kind}");
+        }
         fs::remove_dir_all(&dir).ok();
     }
 

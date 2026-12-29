@@ -29,6 +29,9 @@ const FIRST_READ: u64 = 8 << 20;
 const READ_BUDGET: u64 = 96 << 20;
 /// How long `follow` reads on between two maps, until all was read once.
 pub const MAP_EVERY: Duration = Duration::from_millis(300);
+/// How long it waits between two maps after that, or goes on with a second reading: the map is whole, and to make it
+/// lists every file again.
+const STEP_EVERY: Duration = Duration::from_secs(2);
 /// How old an agent process must be to count without a registry file: a session writes its own as it starts, and a
 /// `claude --version` is over by then.
 const UNLISTED_AFTER_MS: u64 = 4000;
@@ -1105,8 +1108,11 @@ impl Follower {
 
     /// Goes on with the reading between two maps: the history first, then its second reading.
     fn read_on(&mut self) {
-        let viz = self.next.as_mut().filter(|_| self.viz.ready).unwrap_or(&mut self.viz);
-        viz.read_on(ms(Some(SystemTime::now())), MAP_EVERY);
+        let now = ms(Some(SystemTime::now()));
+        match &mut self.next {
+            Some(next) if self.viz.ready => next.read_on(now, STEP_EVERY),
+            _ => self.viz.read_on(now, MAP_EVERY),
+        }
     }
 
     /// Builds the map from the files under `home` and the processes that run, and counts the usage with `prices` (none:
@@ -1169,7 +1175,7 @@ pub fn follow(
             (kept, kept_at, worktrees) = (f.viz.transcripts.read_bytes(), Instant::now(), known);
         }
         if f.usage.ready && f.next.is_none() {
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(STEP_EVERY);
         } else {
             f.read_on();
         }
