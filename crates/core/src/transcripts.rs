@@ -1,5 +1,6 @@
 //! Transcripts, read as they grow: the messages sessions send each other (SendMessage and its result), each
 //! session's latest move, its custom title and its token usage. Each file is read from where the last read stopped.
+use crate::threads;
 use crate::usage::{FileTotals, Prices, Spent, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -147,7 +148,7 @@ pub(crate) fn string(raw: Option<&RawValue>) -> Option<String> {
 pub(crate) enum What {
     Title(Option<String>),
     /// An assistant line's: what it spent, the latest move and the messages it sends.
-    Said(Option<Spent>, Option<Move>, Vec<Sent>),
+    Said(Option<Box<Spent>>, Option<Move>, Vec<Sent>),
 }
 
 /// None for the lines that depend on those before them: `handle` reads these.
@@ -190,7 +191,7 @@ pub(crate) fn parse(line: &str, prices: &Prices) -> Option<What> {
         })
     });
     let sent = sent.collect();
-    Some(What::Said(m.usage.map(|_| Spent::of(prices, &j, m, &blocks, ts)), last, sent))
+    Some(What::Said(m.usage.map(|_| Box::new(Spent::of(prices, &j, m, &blocks, ts))), last, sent))
 }
 
 impl What {
@@ -199,7 +200,7 @@ impl What {
             What::Title(title) => st.title = title.or(st.title.take()),
             What::Said(spent, last, sent) => {
                 if let Some(spent) = spent {
-                    usage.add_spent(&mut st.tokens, spent, st.agent, now_ms);
+                    usage.add_spent(&mut st.tokens, *spent, st.agent, now_ms);
                 }
                 st.last = last.or(st.last.take());
                 for m in sent {
@@ -351,7 +352,14 @@ impl Chunk {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// `Transcripts` as they are kept, each one still JSON.
+#[derive(Deserialize)]
+pub(crate) struct SavedTranscripts<'a> {
+    #[serde(borrow)]
+    files: HashMap<PathBuf, &'a RawValue>,
+}
+
+#[derive(Default, Serialize)]
 pub struct Transcripts {
     pub files: HashMap<PathBuf, Transcript>,
     /// How many threads read and parse; none: all the computer can run but two, left to the rest of it.
@@ -364,6 +372,33 @@ impl Transcripts {
     #[must_use]
     pub fn read_bytes(&self) -> u64 {
         self.files.values().map(|t| t.offset).sum()
+    }
+
+    /// Reads back what was kept; none when a transcript is not one. What each reply spent is nearly all of it, on a large
+    /// history: several threads parse a transcript each.
+    pub(crate) fn restore(saved: SavedTranscripts) -> Option<Transcripts> {
+        let files: Vec<_> = saved.files.into_iter().collect();
+        let parsed = threads::each(threads::most(), &files, |(_, t)| serde_json::from_str::<Transcript>(t.get()).ok());
+        let files = files.into_iter().zip(parsed).map(|((path, _), t)| Some((path, t?))).collect::<Option<_>>()?;
+        Some(Transcripts { files, ..Default::default() })
+    }
+
+    /// Those that counted replies without keeping what each one spent: format 1 of the history did not have it.
+    #[must_use]
+    pub fn not_itemized(&self) -> Vec<PathBuf> {
+        self.files.iter().filter(|(_, t)| !t.tokens.itemized()).map(|(f, _)| f.clone()).collect()
+    }
+
+    /// Reads `path` again as far as it was read, for what each of its replies spent. Nothing is counted again, and
+    /// nothing changes when it is gone.
+    pub fn itemize(&mut self, path: &Path) {
+        let Some(st) = self.files.get_mut(path) else { return };
+        let mut alone = Transcripts { threads: self.threads, ..Default::default() };
+        alone.files.insert(path.to_path_buf(), Transcript { agent: st.agent, size: st.offset, ..Default::default() });
+        alone.read(&[path.to_path_buf()], &mut Usage::default(), 0, &mut { u64::MAX });
+        if let Some(again) = alone.files.remove(path).filter(|t| t.offset == st.offset) {
+            st.tokens.itemize(again.tokens);
+        }
     }
 
     /// Notes what the file system just said of `path`: `read` goes up to there without asking it again.

@@ -145,8 +145,8 @@ the built-in ones. When `cswap` is installed, Asterism runs `cswap list --json` 
 limits. It runs no other `cswap` command and reads no credential itself, but `cswap` may ask the provider for each
 account's usage, and renew a sign-in that expired to do so. `ASTERISM_NO_ACCOUNTS=1` turns it off.
 What Asterism read of your history (totals per
-day and model, each session's title and latest move, each worktree's repository, the project and worktree of the sessions reached over SSH) is kept in `history.json` next to its settings, so the next
-launch reads only what is new, and transcripts deleted since still count: delete it and the history is read again,
+day and model, what each reply spent, each session's title and latest move, each worktree's repository, the project and worktree of the sessions reached over SSH) is kept in `history.json` next to its settings, so the next
+launch reads only what is new, and transcripts deleted since still count, also when a price changes: delete it and the history is read again,
 without them. An update that waits for your click is kept
 there too, in `updates`, and removed by a later launch. Other machines you add
 are reached over SSH, and only what their agent reads comes back. It never reads process environments, masks anything in a command line that looks

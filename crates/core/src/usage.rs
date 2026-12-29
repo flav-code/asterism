@@ -177,14 +177,61 @@ fn n(u: &Value, k: &str) -> f64 {
     u.get(k).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
-/// What one reply's usage costs at this price.
-fn cost(price: &Price, u: &Value) -> f64 {
-    let (i, o, cr, cw) =
-        (n(u, "input_tokens"), n(u, "output_tokens"), n(u, "cache_read_input_tokens"), n(u, "cache_creation_input_tokens"));
-    let cw1h = u.pointer("/cache_creation/ephemeral_1h_input_tokens").and_then(Value::as_f64).unwrap_or(0.0);
-    let k = if u.get("speed").and_then(Value::as_str) == Some("fast") { price.fast } else { 1.0 };
-    let r = price.long.filter(|l| i + cr + cw > l.above as f64).map_or(price.rates, |l| l.rates);
-    k * (i * r.input + o * r.output + cr * r.cache_read + (cw - cw1h) * r.cache_write + cw1h * r.cache_write_1h) / 1e6
+/// What a reply, or a call to an advisor model, spent: all that its cost depends on but the price. It is written as a
+/// list, without the names: a long history has a million of them.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(into = "(u32, u32, u32, u32, u32, u32, bool)")]
+pub struct Use {
+    /// As in `Usage::minute`.
+    minute: u32,
+    i: u32,
+    o: u32,
+    cr: u32,
+    cw: u32,
+    /// The part of `cw` kept for an hour.
+    cw1h: u32,
+    fast: bool,
+}
+
+impl From<Use> for (u32, u32, u32, u32, u32, u32, bool) {
+    fn from(u: Use) -> Self {
+        (u.minute, u.i, u.o, u.cr, u.cw, u.cw1h, u.fast)
+    }
+}
+
+impl Use {
+    fn of(u: &Value, ts: u64) -> Use {
+        Use {
+            minute: (ts / 60_000) as u32,
+            i: n(u, "input_tokens") as u32,
+            o: n(u, "output_tokens") as u32,
+            cr: n(u, "cache_read_input_tokens") as u32,
+            cw: n(u, "cache_creation_input_tokens") as u32,
+            cw1h: u.get("cache_creation").map_or(0.0, |c| n(c, "ephemeral_1h_input_tokens")) as u32,
+            fast: u.get("speed").and_then(Value::as_str) == Some("fast"),
+        }
+    }
+    /// Every token of it.
+    fn all(&self) -> u64 {
+        [self.i, self.o, self.cr, self.cw].into_iter().map(u64::from).sum()
+    }
+    fn cost(&self, price: &Price) -> f64 {
+        let [i, o, cr, cw, cw1h] = [self.i, self.o, self.cr, self.cw, self.cw1h].map(f64::from);
+        let k = if self.fast { price.fast } else { 1.0 };
+        let r = price.long.filter(|l| i + cr + cw > l.above as f64).map_or(price.rates, |l| l.rates);
+        k * (i * r.input + o * r.output + cr * r.cache_read + (cw - cw1h) * r.cache_write + cw1h * r.cache_write_1h) / 1e6
+    }
+    /// As totals, at the model's price when it is known. An advisor call is no reply: `n_replies` is 0.
+    fn totals(&self, price: Option<&Price>, n_replies: u64) -> Totals {
+        let [i, o, cr, cw] = [self.i, self.o, self.cr, self.cw].map(u64::from);
+        Totals { i, o, cr, cw, n: n_replies, usd: price.map_or(0.0, |p| self.cost(p)), np: u64::from(price.is_none()) }
+    }
+}
+
+/// The part of the totals of `uses` that the price of their model decides.
+fn value(price: Option<&Price>, uses: &[Use]) -> Totals {
+    let usd = price.map_or(0.0, |p| uses.iter().map(|u| u.cost(p)).sum());
+    Totals { usd, np: if price.is_none() { uses.len() as u64 } else { 0 }, ..Default::default() }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -230,28 +277,35 @@ struct Reply {
     ts: u64,
     /// Totals per model, as the transcript names it: the reply's own, then its calls to an advisor model.
     parts: Vec<(String, Totals)>,
+    /// What each part spent, until it is counted: `FileTotals::spent` keeps it from then on.
+    #[serde(skip)]
+    uses: Vec<Use>,
 }
 
 impl Reply {
     fn of(prices: &Prices, m: &Message, ts: u64) -> Option<Reply> {
         let (id, model) = (string(m.id)?, string(m.model)?);
         let u: Value = serde_json::from_str(m.usage?.get()).ok()?;
-        let own = totals(prices, &model, &u, 1);
+        let own = Use::of(&u, ts);
         // A continued transcript can start with a copy of a real reply whose counters are all zero.
         if model == "<synthetic>" || own.all() == 0 {
             return None;
         }
-        let mut parts = vec![(model, own)];
+        let own_totals = own.totals(prices.get(&model), 1);
+        let (mut parts, mut uses) = (vec![(model, own_totals)], vec![own]);
         // Calls to an advisor model are not in the reply's own counters; the "message" iterations are.
         for it in u.get("iterations").and_then(Value::as_array).into_iter().flatten() {
             if it.get("type").and_then(Value::as_str) == Some("advisor_message")
                 && let Some(advisor) = it.get("model").and_then(Value::as_str)
             {
-                parts.push((advisor.to_string(), totals(prices, advisor, it, 0)));
+                let call = Use::of(it, ts);
+                if call.all() > 0 {
+                    parts.push((advisor.to_string(), call.totals(prices.get(advisor), 0)));
+                    uses.push(call);
+                }
             }
         }
-        parts.retain(|(_, t)| t.all() > 0);
-        Some(Reply { id, ts, parts })
+        Some(Reply { id, ts, parts, uses })
     }
     fn tokens(&self) -> u64 {
         self.parts.iter().map(|(_, t)| t.all()).sum()
@@ -285,12 +339,42 @@ pub struct FileTotals {
     pub days: BTreeMap<String, Totals>,
     #[serde(default)]
     pub hours: BTreeMap<String, Totals>,
+    /// What was spent in each local hour, in the order it was read, by model as the transcript names it: a new price
+    /// counts from there. Format 1 of the history did not keep it: see `itemized`.
+    #[serde(default)]
+    spent: BTreeMap<String, Vec<(String, Vec<Use>)>>,
     pub cwd: Option<String>,
     pub slug: Option<String>,
     /// The last reply counted, kept on disk too: a launch can fall between two of its lines.
     /// shortcut: only a file's last reply can grow, not one first read from a fork's partial copy (0.02 % of the output
     /// tokens are missed), keep the amounts of every reply if that rises.
     last: Option<Reply>,
+}
+
+impl FileTotals {
+    /// Whether `spent` has all that was counted.
+    pub(crate) fn itemized(&self) -> bool {
+        self.spent.values().flatten().flat_map(|(_, uses)| uses).map(Use::all).sum::<u64>() == self.total.all()
+    }
+
+    /// Takes `spent` from `alone`: the same part of the same transcript, counted as if there were no other. A fork
+    /// starts with the replies it copied, so those that another transcript counted are the first ones.
+    pub(crate) fn itemize(&mut self, alone: FileTotals) {
+        let (mut copied, mut spent) = (alone.total.all().saturating_sub(self.total.all()), alone.spent);
+        for (_, uses) in spent.values_mut().flatten() {
+            let first = uses.iter().take_while(|u| {
+                let is = u.all() <= copied;
+                copied -= if is { u.all() } else { 0 };
+                is
+            });
+            let first = first.count();
+            uses.drain(..first);
+            if !uses.is_empty() {
+                break;
+            }
+        }
+        self.spent = spent;
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -334,7 +418,7 @@ mod pairs {
 /// Everything counted so far, across all transcripts.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Usage {
-    /// What its dollars were counted with.
+    /// What its dollars were counted with, but those `reprice` could not bring to them.
     pub prices: Prices,
     seen: HashSet<String>,
     tool_ids: HashSet<String>,
@@ -354,20 +438,6 @@ pub struct Usage {
     pub version: u64,
 }
 
-/// A usage of `model` as totals, at its API price when it is known. An advisor call is no reply: `n_replies` is 0.
-fn totals(prices: &Prices, model: &str, u: &Value, n_replies: u64) -> Totals {
-    let usd = prices.get(model).map(|p| cost(p, u));
-    Totals {
-        i: n(u, "input_tokens") as u64,
-        o: n(u, "output_tokens") as u64,
-        cr: n(u, "cache_read_input_tokens") as u64,
-        cw: n(u, "cache_creation_input_tokens") as u64,
-        n: n_replies,
-        usd: usd.unwrap_or(0.0),
-        np: u64::from(usd.is_none()),
-    }
-}
-
 /// The local day and hour of a moment, as in `DayKey`.
 fn day_and_hour(ms: u64) -> (String, String) {
     let at = Local.timestamp_millis_opt(ms as i64).single();
@@ -381,10 +451,9 @@ pub fn day_key(ms: u64) -> String {
 }
 
 impl Usage {
-    /// Reads back a usage kept as JSON; none when it is not one. The ids are nearly all of it, two million on a large
+    /// Reads back a usage from the JSON of its fields; none when it is not one. The ids are nearly all of it, two million on a large
     /// history: each kind is parsed on its own thread.
-    pub(crate) fn restore(json: &str) -> Option<Usage> {
-        let mut parts: HashMap<&str, &RawValue> = serde_json::from_str(json).ok()?;
+    pub(crate) fn restore(mut parts: HashMap<&str, &RawValue>) -> Option<Usage> {
         let none = serde_json::from_str("[]").ok()?;
         let (seen, tool_ids) = (parts.insert("seen", none)?, parts.insert("tool_ids", none)?);
         let set = |raw: &RawValue| Some(serde_json::from_str::<Vec<String>>(raw.get()).ok()?.into_iter().collect::<HashSet<_>>());
@@ -426,7 +495,7 @@ impl Usage {
     /// Adds a reply to every total it belongs to.
     fn count(&mut self, file: &mut FileTotals, reply: &Reply, agent: bool, now_ms: u64) {
         let (day, hour) = day_and_hour(reply.ts);
-        for (model, t) in &reply.parts {
+        for ((model, t), spent) in reply.parts.iter().zip(&reply.uses) {
             let key = |at: &str| DayKey { day: at.to_string(), model: model_id(model).to_string(), agent };
             self.day.entry(key(&day)).or_default().add(t);
             self.hour.entry(key(&hour)).or_default().add(t);
@@ -439,10 +508,16 @@ impl Usage {
             file.total.add(t);
             file.days.entry(day.clone()).or_default().add(t);
             file.hours.entry(hour.clone()).or_default().add(t);
+            let of_hour = file.spent.entry(hour.clone()).or_default();
+            match of_hour.last_mut().filter(|(m, _)| m == model) {
+                Some((_, uses)) => uses.push(*spent),
+                None => of_hour.push((model.clone(), vec![*spent])),
+            }
         }
     }
 
-    /// Takes a reply back out of every total `count` added it to. An entry left with nothing in it is removed.
+    /// Takes a transcript's last reply back out of all that `count` added it to. An entry left with nothing in it is
+    /// removed.
     fn uncount(&mut self, file: &mut FileTotals, reply: &Reply, agent: bool) {
         let ((day, hour), minute) = (day_and_hour(reply.ts), reply.ts / 60_000);
         for (model, t) in &reply.parts {
@@ -467,7 +542,57 @@ impl Usage {
                     map.remove(at);
                 }
             }
+            // Each part is the last one of its hour. Format 1 kept none.
+            let Some(of_hour) = file.spent.get_mut(&hour) else { continue };
+            if of_hour.last_mut().is_some_and(|(_, uses)| uses.pop().is_some() && uses.is_empty()) {
+                of_hour.pop();
+            }
+            if of_hour.is_empty() {
+                file.spent.remove(&hour);
+            }
         }
+    }
+
+    /// Brings the dollars to `prices`, in `files` too: the totals of every transcript, and whether it is a subagent's.
+    /// The tokens and the replies do not move, and what `spent` lacks keeps the cost it was counted at.
+    pub fn reprice<'a>(&mut self, files: impl Iterator<Item = (&'a mut FileTotals, bool)>, prices: &Prices) {
+        let old = std::mem::replace(&mut self.prices, prices.clone());
+        for (file, agent) in files {
+            // Its last reply can still be taken back out: at the new prices then. Its parts are the last ones of its hour.
+            if let Some(last) = &mut file.last
+                && let Some(of_hour) = file.spent.get(&day_and_hour(last.ts).1)
+            {
+                let uses = of_hour.iter().flat_map(|(_, uses)| uses).rev();
+                for ((model, t), u) in last.parts.iter_mut().rev().zip(uses) {
+                    *t = u.totals(prices.get(model), t.n);
+                }
+            }
+            for (hour, of_hour) in &file.spent {
+                let day = hour.split('T').next().unwrap_or_default();
+                for (model, uses) in of_hour {
+                    let (was, is) = (old.get(model), prices.get(model));
+                    if was == is {
+                        continue;
+                    }
+                    let key = |at: &str| DayKey { day: at.to_string(), model: model_id(model).to_string(), agent };
+                    let (less, more) = (value(was, uses), value(is, uses));
+                    let own = [Some(&mut file.total), file.days.get_mut(day), file.hours.get_mut(hour)];
+                    for t in own.into_iter().chain([self.day.get_mut(&key(day)), self.hour.get_mut(&key(hour))]).flatten() {
+                        t.take(&less);
+                        t.add(&more);
+                    }
+                    for u in uses {
+                        if let Some(t) = self.minute.get_mut(&u64::from(u.minute)) {
+                            t.take(&value(was, &[*u]));
+                            t.add(&value(is, &[*u]));
+                        }
+                    }
+                    let unpriced = self.unpriced.entry(model.clone()).or_default();
+                    *unpriced = (*unpriced + more.np).saturating_sub(less.np);
+                }
+            }
+        }
+        self.unpriced.retain(|_, n| *n > 0);
     }
 
     /// Whether every model counted so far costs the same with `prices`: its dollars are then right with them too.
@@ -492,7 +617,7 @@ mod tests {
     impl Usage {
         fn add(&mut self, file: &mut FileTotals, line: &Value, agent: bool, now_ms: u64) {
             let Some(What::Said(Some(spent), ..)) = parse(&line.to_string(), &self.prices) else { panic!("{line}") };
-            self.add_spent(file, spent, agent, now_ms);
+            self.add_spent(file, *spent, agent, now_ms);
         }
     }
 
@@ -504,7 +629,7 @@ mod tests {
     #[test]
     fn prices() {
         let p = Prices::default();
-        let cost = |model: &str, u: Value| p.get(model).map(|p| cost(p, &u));
+        let cost = |model: &str, u: Value| p.get(model).map(|p| Use::of(&u, 0).cost(p));
         let close = |a: Option<f64>, b: f64| assert!((a.unwrap() - b).abs() < 1e-9, "{a:?} vs {b}");
         close(cost("claude-opus-5-5", json!({ "output_tokens": 1e6 })), 20.0);
         close(cost("claude-opus-5-5", json!({ "cache_read_input_tokens": 1e6 })), 0.2);
@@ -657,6 +782,117 @@ mod tests {
         assert!((f.total.usd - 20.00018).abs() < 1e-9, "{}", f.total.usd);
     }
 
+    /// Brought to new prices, a usage is what it would be had it been counted with them.
+    #[test]
+    fn new_prices_count_as_if_they_had_been_there() {
+        let price = |o: f64, long: Option<LongPrompt>| Price { rates: rates(o / 5.0, o, o / 50.0), fast: o, long };
+        let prices = |models: &[(&str, Price)]| Prices {
+            date: "2026-12-22".into(),
+            models: models.iter().map(|(m, p)| (m.to_string(), *p)).collect(),
+        };
+        let long = LongPrompt { above: 1000, rates: rates(7.0, 30.0, 1.0) };
+        // One gets another price and one for its long prompts, one gets its first price, one loses it, one keeps it.
+        let old =
+            prices(&[("claude-opus-5-5", price(5.0, None)), ("claude-lost-1", price(4.0, None)), ("claude-same-1", price(2.0, None))]);
+        let new = prices(&[
+            ("claude-opus-5-5", price(10.0, Some(long))),
+            ("claude-next-9", price(3.0, Some(long))),
+            ("claude-same-1", price(2.0, None)),
+        ]);
+        let now = crate::sessions::iso_ms("2026-10-30T13:30:00Z").unwrap();
+        let count = |prices: &Prices| {
+            let (mut u, mut main, mut sub) =
+                (Usage { prices: prices.clone(), ..Default::default() }, FileTotals::default(), FileTotals::default());
+            let of = |model: &str, id: &str, at: &str, usage: Value| {
+                let mut line = line(id, at, usage);
+                line["message"]["model"] = model.into();
+                line
+            };
+            let long = json!({ "input_tokens": 600, "output_tokens": 50, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 200,
+                "cache_creation": { "ephemeral_1h_input_tokens": 150 }, "speed": "fast" });
+            let advised = json!({ "input_tokens": 1000, "output_tokens": 9, "iterations": [
+                { "type": "advisor_message", "model": "claude-next-9", "input_tokens": 1001, "output_tokens": 5 },
+                { "type": "advisor_message", "model": "claude-lost-1", "output_tokens": 0 },
+                { "type": "advisor_message", "model": "claude-same-1", "output_tokens": 6 }] });
+            u.add(&mut main, &line("msg_1", "09:00:00", long.clone()), false, now); // not in the last two hours
+            u.add(&mut main, &of("claude-next-9", "msg_2", "12:10:00", long.clone()), false, now);
+            u.add(&mut main, &of("claude-lost-1", "msg_3", "12:10:01", long), false, now);
+            u.add(&mut sub, &line("msg_4", "12:20:00", advised.clone()), true, now);
+            u.add(&mut main, &line("msg_5", "12:59:59", advised), false, now);
+            // The last one's whole line comes after it was counted, with fewer calls to an advisor.
+            u.add(&mut main, &line("msg_5", "13:00:00", json!({ "input_tokens": 1001, "output_tokens": 4000 })), false, now);
+            (u, main, sub)
+        };
+        // To a billionth of a $.
+        let written = |(u, main, sub): &(Usage, FileTotals, FileTotals)| {
+            let round = |t: &Totals| (t.i, t.o, t.cr, t.cw, t.n, t.np, (t.usd * 1e9).round());
+            let by_key = |m: &HashMap<DayKey, Totals>| m.iter().map(|(k, t)| (format!("{k:?}"), round(t))).collect::<BTreeMap<_, _>>();
+            let by_time = |m: &BTreeMap<String, Totals>| m.iter().map(|(k, t)| (k.clone(), round(t))).collect::<BTreeMap<_, _>>();
+            let file = |f: &FileTotals| (round(&f.total), by_time(&f.days), by_time(&f.hours));
+            let minutes: Vec<_> = u.minute.iter().map(|(m, t)| (*m, round(t))).collect();
+            let unpriced: BTreeMap<_, _> = u.unpriced.clone().into_iter().collect();
+            (by_key(&u.day), by_key(&u.hour), minutes, unpriced, file(main), file(sub), u.prices.clone())
+        };
+        let mut counted = count(&old);
+        assert!(counted.1.itemized() && counted.2.itemized());
+        assert_ne!(written(&counted), written(&count(&new)));
+        for prices in [&new, &old] {
+            let (u, main, sub) = &mut counted;
+            u.reprice([(main, false), (sub, true)].into_iter(), prices);
+            assert_eq!(written(&counted), written(&count(prices)));
+        }
+    }
+
+    /// Prices that change between two lines of a reply: its whole line still takes out all that the first one added,
+    /// whether the model gets its first price, loses it or gets another one. So does one read after a launch.
+    #[test]
+    fn a_reply_that_grows_after_a_new_price_counts_once() {
+        let at = |o: f64| Price { rates: rates(1.0, o, 0.1), fast: FAST, long: None };
+        let prices = |o: Option<f64>| Prices {
+            date: "2026-12-22".into(),
+            models: [("claude-same-1", Some(2.0)), ("claude-opus-5-5", o)]
+                .into_iter()
+                .filter_map(|(m, o)| Some((m.to_string(), at(o?))))
+                .collect(),
+        };
+        let now = crate::sessions::iso_ms("2026-10-30T12:30:00Z").unwrap();
+        // Another reply of the model, which has to keep its own dollars, then one with calls to two advisor models.
+        let other = line("msg_1", "12:00:00", json!({ "output_tokens": 1_000_000 }));
+        let grown = |o: u64| {
+            line(
+                "msg_2",
+                "12:10:00",
+                json!({ "output_tokens": o, "cache_creation_input_tokens": 1_000_000,
+                "cache_creation": { "ephemeral_1h_input_tokens": 1_000_000 }, "iterations": [
+                { "type": "advisor_message", "model": "claude-same-1", "output_tokens": 1_000_000 },
+                { "type": "advisor_message", "model": "claude-opus-5-5", "output_tokens": 2_000_000 }] }),
+            )
+        };
+        let written = |u: &Usage, f: &FileTotals| {
+            let round = |t: &Totals| (t.all(), t.n, t.np, (t.usd * 1e6).round());
+            let by_key = |m: &HashMap<DayKey, Totals>| m.iter().map(|(k, t)| (format!("{k:?}"), round(t))).collect::<BTreeMap<_, _>>();
+            let own: Vec<_> = f.days.values().chain(f.hours.values()).chain([&f.total]).chain(u.minute.values()).map(round).collect();
+            (by_key(&u.day), by_key(&u.hour), own, u.unpriced.clone())
+        };
+        for (old, new) in [(None, Some(3.0)), (Some(3.0), None), (Some(3.0), Some(5.0)), (Some(5.0), Some(3.0))] {
+            for restored in [false, true] {
+                let (mut u, mut f) = (Usage { prices: prices(old), ..Default::default() }, FileTotals::default());
+                u.add(&mut f, &other, false, now);
+                u.add(&mut f, &grown(1_000_000), false, now);
+                if restored {
+                    f = serde_json::from_value(serde_json::to_value(&f).unwrap()).unwrap();
+                }
+                u.reprice([(&mut f, false)].into_iter(), &prices(new));
+                u.add(&mut f, &grown(4_000_000), false, now);
+
+                let (mut again, mut whole) = (Usage { prices: prices(new), ..Default::default() }, FileTotals::default());
+                again.add(&mut whole, &other, false, now);
+                again.add(&mut whole, &grown(4_000_000), false, now);
+                assert_eq!(written(&u, &f), written(&again, &whole), "{old:?} to {new:?}, restored: {restored}");
+            }
+        }
+    }
+
     #[test]
     fn a_zeroed_copy_does_not_hide_the_reply() {
         let (mut u, mut copy, mut real) = (Usage::default(), FileTotals::default(), FileTotals::default());
@@ -694,7 +930,7 @@ mod tests {
         let mut u = Usage::default();
         u.add(&mut FileTotals::default(), &reply, false, 0);
         let saved = serde_json::to_string(&u).unwrap();
-        let mut back = Usage::restore(&saved).unwrap();
+        let mut back = Usage::restore(serde_json::from_str(&saved).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&u).unwrap());
         back.add(&mut FileTotals::default(), &reply, false, 0);
         assert_eq!((back.version, back.tools["Bash"], back.day.values().map(|t| t.o).sum::<u64>()), (1, 1, 10));
@@ -702,7 +938,7 @@ mod tests {
         let without = |k: &str| {
             let mut v: Value = serde_json::from_str(&saved).unwrap();
             v.as_object_mut().unwrap().remove(k);
-            Usage::restore(&v.to_string()).is_none()
+            Usage::restore(serde_json::from_str(&v.to_string()).unwrap()).is_none()
         };
         assert!(["seen", "tool_ids", "prices"].into_iter().all(without), "a part is missing: it is no usage");
     }
