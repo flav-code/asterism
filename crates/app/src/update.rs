@@ -160,7 +160,7 @@ pub fn start() -> watch::Receiver<State> {
             // ASTERISM_UPDATE_URL (a test release) checks right away.
             std::thread::sleep(if std::env::var("ASTERISM_UPDATE_URL").is_ok() { Duration::from_secs(2) } else { FIRST_CHECK });
             // Not at launch: until then, the script of an update may still be swapping the bundles.
-            remove_left(&downloads());
+            remove_left(&downloads(), unmount);
             loop {
                 if let Err(e) = check_once(tx) {
                     eprintln!("update check: {e}");
@@ -193,11 +193,15 @@ fn hold(dir: &Path) -> std::io::Result<File> {
     Ok(lock)
 }
 
-/// Removes what the Asterisms that quit left behind: their downloads, the copied bundles.
-fn remove_left(downloads: &Path) {
-    for dir in std::fs::read_dir(downloads).into_iter().flatten().flatten().map(|e| e.path()) {
+/// Removes what the Asterisms that quit left behind: their downloads, the copied bundles. One that was killed while it
+/// unpacked an update left its disk image mounted: `unmount` gets it first, or its folder could not be deleted.
+fn remove_left(downloads: &Path, unmount: impl Fn(&Path)) {
+    let inside = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    for dir in inside(downloads) {
         let running = File::open(dir.join("lock")).is_ok_and(|lock| lock.try_lock().is_err());
         if !running {
+            // Nothing is ever written in a mount folder: one that holds something has an image mounted on it.
+            inside(&dir).map(|work| mount_of(&work)).filter(|mount| inside(mount).next().is_some()).for_each(|mount| unmount(&mount));
             std::fs::remove_dir_all(dir).ok();
         }
     }
@@ -392,6 +396,16 @@ fn unpacked(file: &Path) -> PathBuf {
     work_of(file).join("Asterism.app")
 }
 
+/// Where the disk image is mounted while its app is copied to the folder `work`.
+fn mount_of(work: &Path) -> PathBuf {
+    work.join("mnt")
+}
+
+/// Unmounts the disk image mounted on the folder `mount`. Forced: one that stays there would make the next try fail.
+fn unmount(mount: &Path) {
+    run("hdiutil", &["detach", &mount.to_string_lossy(), "-force", "-quiet"]).ok();
+}
+
 /// Copies the new app out of the disk image `file`. Windows has nothing to unpack: its installer does it all.
 fn unpack(file: &Path) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
@@ -399,13 +413,12 @@ fn unpack(file: &Path) -> Result<(), String> {
     }
     let work = work_of(file);
     std::fs::remove_dir_all(&work).ok();
-    let mount = work.join("mnt");
+    let mount = mount_of(&work);
     std::fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
     let m = mount.to_string_lossy().to_string();
     run("hdiutil", &["attach", "-nobrowse", "-readonly", "-mountpoint", &m, &file.to_string_lossy()])?;
     let copied = run("ditto", &[&format!("{m}/Asterism.app"), &unpacked(file).to_string_lossy()]);
-    // Forced: an image that stays mounted there would make the next try fail.
-    run("hdiutil", &["detach", &m, "-force", "-quiet"]).ok();
+    unmount(&mount);
     copied
 }
 
@@ -417,10 +430,15 @@ fn whole(app: &Path) -> bool {
 /// Waits for this app to quit, swaps the bundles and opens the new one. The old bundle goes only once the new one has
 /// opened; when something fails before that, it is put back and opened. `-n`: macOS can still count the app that just
 /// quit as running, and another Asterism may be: a plain `open` would only bring that one to the front.
+/// An old bundle that an earlier update could not delete (another account of the Mac installed it) keeps its name:
+/// this one is then moved aside as `.old.1.app`, or the next number that is free.
 const SWAP: &str = r#"
-pid=$1 old=$2 new=$3 work=$4 aside="${2%.app}.old.app"
+pid=$1 old=$2 new=$3 work=$4 base="${2%.app}.old" n=0
 while kill -0 "$pid" 2>/dev/null; do sleep 0.02; done
-if rm -rf "$aside" && mv "$old" "$aside"; then
+rm -rf "$base.app" "$base".[0-9].app
+aside=$base.app
+while [ -e "$aside" ]; do n=$((n + 1)); aside=$base.$n.app; done
+if mv "$old" "$aside"; then
     mv "$new" "$old" && open -n "$old" && { rm -rf "$aside" "$work"; exit; }
     rm -rf "$old"
     mv "$aside" "$old"
@@ -604,7 +622,7 @@ mod tests {
         // A command that another test starts shares the lock for an instant, until it runs: a lock let go can look held.
         let removed = |dir: &Path| {
             (0..100).any(|_| {
-                remove_left(&downloads);
+                remove_left(&downloads, |_| ());
                 std::thread::sleep(Duration::from_millis(10));
                 !dir.exists()
             })
@@ -613,6 +631,29 @@ mod tests {
         assert!(removed(&quit) && running.exists());
         drop(lock);
         assert!(removed(&running));
+        std::fs::remove_dir_all(downloads).ok();
+    }
+
+    #[test]
+    fn a_launch_unmounts_only_what_a_killed_one_left_mounted() {
+        let downloads = scratch("mounted");
+        // Two updates each: the image of the first is still mounted, the one of the second is not.
+        let update = |pid: &str| {
+            let mounts = ["Asterism-1.work", "Asterism-2.work"].map(|work| mount_of(&downloads.join(pid).join(work)));
+            mounts.iter().for_each(|mount| std::fs::create_dir_all(mount).unwrap());
+            std::fs::write(mounts[0].join("Asterism.app"), "in the image").unwrap();
+            mounts[0].clone()
+        };
+        let (running, killed) = (update("1"), update("2"));
+        let _lock = hold(&downloads.join("1")).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        remove_left(&downloads, |mount| {
+            assert!(mount.join("Asterism.app").exists(), "before anything there is deleted");
+            asked.borrow_mut().push(mount.to_path_buf());
+        });
+        assert_eq!(asked.into_inner(), [killed]);
+        assert!(!downloads.join("2").exists());
+        assert!(running.join("Asterism.app").exists());
         std::fs::remove_dir_all(downloads).ok();
     }
 
@@ -627,9 +668,9 @@ mod tests {
     }
 
     /// Runs the swap of "old" for "new", with `open` replaced by the shell `script`, after `prepare`. Gives what the
-    /// place of the bundle holds then, and the texts of the bundles that were opened.
+    /// place of the bundle holds then, the texts of the bundles that were opened, and the names of all that is there.
     #[cfg(target_os = "macos")]
-    fn swapped(test: &str, script: &str, prepare: impl Fn(&Path, &Path)) -> (String, String) {
+    fn swapped(test: &str, script: &str, prepare: impl Fn(&Path, &Path)) -> (String, String, Vec<String>) {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch(test);
         // Quoted as it must be: a space, a quote and a dollar in the path.
@@ -659,11 +700,11 @@ cat "$2/text" >> '{}'
         let mut quit = Command::new("true").spawn().unwrap();
         quit.wait().unwrap();
         swap(quit.id(), &file, &at).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).status().unwrap();
-        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let left: Vec<_> = std::fs::read_dir(&apps).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(left, ["Asterism.app"], "nothing else stays there");
+        run("chmod", &["-R", "u+w", &apps.to_string_lossy()]).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(&apps).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
         assert!(!work_of(&file).exists());
-        let texts = (std::fs::read_to_string(at.join("text")).unwrap(), std::fs::read_to_string(log).unwrap());
+        let texts = (std::fs::read_to_string(at.join("text")).unwrap(), std::fs::read_to_string(log).unwrap(), left);
         std::fs::remove_dir_all(dir).ok();
         texts
     }
@@ -672,7 +713,8 @@ cat "$2/text" >> '{}'
     #[test]
     fn a_swap_never_leaves_without_the_app() {
         use std::os::unix::fs::PermissionsExt;
-        let texts = |place: &str, opened: &str| (place.to_string(), opened.to_string());
+        // Nothing else stays there.
+        let texts = |place: &str, opened: &str| (place.to_string(), opened.to_string(), vec!["Asterism.app".to_string()]);
         // The old one is still there when the new one opens.
         let there = r#"test "$(cat "${2%.app}.old.app/text")" = old"#;
         assert_eq!(swapped("swap", there, |_, _| ()), texts("new", "new"));
@@ -686,6 +728,30 @@ cat "$2/text" >> '{}'
         assert_eq!(swapped("swap-gone", "", gone), texts("old", "old"));
         // The new one does not open.
         assert_eq!(swapped("swap-refused", r#"grep -q old "$2/text""#, |_, _| ()), texts("old", "newold"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_old_app_that_can_not_be_deleted_does_not_stop_a_swap() {
+        use std::os::unix::fs::PermissionsExt;
+        // Left by earlier updates: two that can't be deleted, one that can.
+        let left = |apps: &Path, _: &Path| {
+            for (name, mode) in [("Asterism.old.app", 0o555), ("Asterism.old.1.app", 0o555), ("Asterism.old.3.app", 0o755)] {
+                let folder = apps.join(name).join("Contents");
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join("file"), "").unwrap();
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        let texts = |place: &str, opened: &str| {
+            let names = ["Asterism.app", "Asterism.old.1.app", "Asterism.old.app"].map(String::from);
+            (place.to_string(), opened.to_string(), names.to_vec())
+        };
+        // The old one is still there when the new one opens, and goes after.
+        let there = r#"test "$(cat "${2%.app}.old.2.app/text")" = old"#;
+        assert_eq!(swapped("swap-stuck", there, left), texts("new", "new"));
+        // The new one does not open: the old one is put back.
+        assert_eq!(swapped("swap-stuck-refused", r#"grep -q old "$2/text""#, left), texts("old", "newold"));
     }
 
     #[cfg(target_os = "macos")]
