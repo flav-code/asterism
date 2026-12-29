@@ -1008,6 +1008,7 @@ mod tests {
     fn a_session_is_cut_into_what_it_started() {
         let s = SessionView {
             id: "s".into(),
+            host_id: None,
             title: String::new(),
             project: String::new(),
             kind: String::new(),

@@ -46,6 +46,9 @@ fn main() {
         return;
     }
     let (tx, rx) = tokio::sync::watch::channel(None::<Arc<Report>>);
+    let (gtx, grx): (_, shell::GraphFeed) = tokio::sync::watch::channel(None);
+    #[cfg(feature = "snapshot")]
+    let map = grx.clone();
     // Both threads show the desktop app's sessions: its files are listed and decoded once for the two.
     let desktop = DesktopStore::default();
     let for_machine = desktop.clone();
@@ -60,7 +63,16 @@ fn main() {
                 let mut wait = Duration::from_millis(500);
                 loop {
                     tokio::time::sleep(wait).await;
-                    if tx.send(Some(Arc::new(monitor.sample().await))).is_err() {
+                    let report = monitor.sample().await;
+                    // Made up here, before the window has it. It waits for the map, which says how sessions are named.
+                    #[cfg(feature = "snapshot")]
+                    let report = if demo::on() {
+                        let Some((graph, _)) = map.borrow().clone() else { continue };
+                        demo::report(report, &graph)
+                    } else {
+                        report
+                    };
+                    if tx.send(Some(Arc::new(report))).is_err() {
                         break;
                     }
                     wait = monitor.desktop.wait(SAMPLE_EVERY);
@@ -69,7 +81,6 @@ fn main() {
         })
         .expect("the machine thread");
 
-    let (gtx, grx) = tokio::sync::watch::channel(None);
     std::thread::Builder::new()
         .name("sessions".into())
         .spawn(move || {

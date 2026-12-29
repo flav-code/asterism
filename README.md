@@ -15,7 +15,7 @@ back under the session that started it, and draws the sessions as a map: who sta
 
 ![The Usage tab: how much of its limits each account has used](docs/accounts.png)
 
-The screenshots come from demo mode: real sessions, with every title, project and message replaced by made-up ones. The
+The screenshots come from demo mode: real sessions, with every title, project, message, command and container replaced by made-up ones. The
 accounts and the usage above them are made up too.
 
 **Status:** early. Works on macOS; Windows builds but is not tested yet.
