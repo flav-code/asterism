@@ -1602,7 +1602,7 @@ mod tests {
             u.days.sort_by_key(|d| (d.d.clone(), d.agent));
             u.hours.sort_by_key(|d| (d.d.clone(), d.agent));
             u.sessions.sort_by_key(|s| s.id.clone());
-            (graph, serde_json::to_value(&u).unwrap(), serde_json::to_value(&viz.transcripts).unwrap())
+            (graph, serde_json::to_value(&u).unwrap(), serde_json::to_value(&viz.transcripts).unwrap(), viz)
         };
         let (one, several) = (read(1), read(6));
         assert!(one.0.same(&several.0), "the sessions and messages are the same");
@@ -1610,8 +1610,8 @@ mod tests {
         assert!(one.2 == several.2, "and all that is kept of each transcript");
 
         // Each reply once, with its whole line, for the first transcript read that has it: the newest.
-        let tokens = |f: &str| several.2["files"][dir.join(f).to_str().unwrap()]["tokens"]["total"]["o"].as_u64();
-        assert_eq!(["fork.jsonl", "fork/subagents/agent-a1.jsonl", "old.jsonl"].map(tokens), [Some(2110), Some(500), Some(0)]);
+        let tokens = |f: &str| several.3.transcripts.files[&dir.join(f)].tokens.total.o;
+        assert_eq!(["fork.jsonl", "fork/subagents/agent-a1.jsonl", "old.jsonl"].map(tokens), [2110, 500, 0]);
         let messages: Vec<_> = several.0.messages.iter().map(|m| (m.id.as_str(), m.ok, m.note.as_str())).collect();
         assert_eq!(messages, [("tu_1", Some(true), "Sent")]);
         let titles: Vec<_> = several.0.nodes.iter().filter(|n| n.kind == NodeKind::Cli).map(|n| n.title.as_str()).collect();
