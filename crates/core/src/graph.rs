@@ -983,7 +983,7 @@ impl Visualizer {
                 let ost = self.transcripts.files.get(&own);
                 let Titled { title, project, kind } = self.titles.get(&id).cloned().unwrap_or_else(|| {
                     let title = ost
-                        .and_then(|o| o.title.clone().or_else(|| o.tokens.slug.clone()))
+                        .and_then(|o| o.title.clone().or_else(|| o.prompt.clone()).or_else(|| o.tokens.slug.clone()))
                         .unwrap_or_else(|| uuid.chars().take(8).collect());
                     // The session's own folder, not a subagent's (which may work elsewhere).
                     let cwd = ost.and_then(|o| o.tokens.cwd.as_deref()).or(st.tokens.cwd.as_deref());
@@ -1777,6 +1777,40 @@ mod tests {
         assert!(last.save(&cache));
         let kept: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
         assert_eq!(kept["worktrees"][&gone], "api");
+        fs::remove_dir_all(&home).ok();
+    }
+
+    /// A session whose transcript is gone keeps, in the usage, the name the map gave it: its own title, else its first
+    /// prompt.
+    #[test]
+    fn a_gone_session_keeps_the_name_it_had_on_the_map() {
+        let home = std::env::temp_dir().join(format!("asterism-name-test-{}", std::process::id()));
+        let (dir, cache) = (home.join(".claude/projects/-srv-api"), home.join("history.json"));
+        fs::create_dir_all(&dir).unwrap();
+        let session = |id: &str, title: &str| {
+            let user = r#"{"type":"user","timestamp":"2026-11-08T10:00:00Z","message":{"content":"Fix the **login** page"}}"#;
+            let reply = serde_json::json!({ "type": "assistant", "timestamp": "2026-11-08T10:01:00Z", "slug": "calm-sea",
+                "message": { "id": id, "model": "claude-opus-5-5", "usage": { "output_tokens": 100 },
+                    "content": [{ "type": "text", "text": "Done" }] } });
+            fs::write(dir.join(format!("{id}.jsonl")), format!("{user}\n{reply}\n{title}")).unwrap();
+        };
+        session("aaa", "");
+        session("bbb", "{\"type\":\"custom-title\",\"customTitle\":\"Auth\"}\n");
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        let (names, now) = (["Auth", "Fix the login page"], 1_800_000_000_000);
+        let mut first = Visualizer::default();
+        first.build(&home, &[], &[], now); // the first build reads the files
+        let map = first.build(&home, &[], &[], now);
+        assert_eq!(sorted(map.nodes.into_iter().map(|n| n.title).collect()), names);
+        assert!(first.save(&cache));
+
+        fs::remove_dir_all(&dir).unwrap();
+        let mut second = Visualizer::restore(&cache);
+        assert!(second.build(&home, &[], &[], now).nodes.is_empty());
+        assert_eq!(sorted(second.usage_view().sessions.into_iter().map(|s| s.title).collect()), names);
         fs::remove_dir_all(&home).ok();
     }
 
