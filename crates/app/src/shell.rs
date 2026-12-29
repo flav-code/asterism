@@ -179,6 +179,8 @@ pub struct Shell {
     /// The update is being installed (downloaded again first, at times), or why it could not be, said in its window.
     update_installing: bool,
     update_failed: Option<String>,
+    /// The version that could not be put in place before this launch: its window names it until a check finds it again.
+    update_tried: String,
     /// "What's new" of the settings: its notes are being asked, or why they could not be had.
     notes_loading: bool,
     notes_failed: Option<String>,
@@ -326,6 +328,11 @@ impl Shell {
         map.update(cx, |m, _| m.active = tab == Tab::Map);
         timeline.update(cx, |t, _| t.active = tab == Tab::Timeline);
         dash.update(cx, |d, _| d.active = tab == Tab::Usage);
+        let version_focus = cx.focus_handle();
+        let failed = update::failed_before();
+        if failed.is_some() {
+            version_focus.focus(window, cx);
+        }
         Shell {
             tab,
             filters,
@@ -361,10 +368,11 @@ impl Shell {
             settings_focus: cx.focus_handle(),
             update_checking: false,
             update_answer: None,
-            version_window: None,
-            version_focus: cx.focus_handle(),
+            version_window: failed.is_some().then_some(VersionWindow::Ready),
+            version_focus,
             update_installing: false,
-            update_failed: None,
+            update_tried: failed.as_ref().map(|f| f.version.clone()).unwrap_or_default(),
+            update_failed: failed.map(|f| f.why),
             notes_loading: false,
             notes_failed: None,
             storage: Storage::default(),
@@ -407,6 +415,10 @@ impl Shell {
                 Err(e) => return eprintln!("release notes: {e}"),
             };
             this.update_in(cx, |s, window, cx| {
+                // The window of an update that failed stays: the next launch shows the notes.
+                if s.update_failed.is_some() {
+                    return;
+                }
                 settings::change(cx, |st| st.seen_version = Some(VERSION.to_string()));
                 if !notes.sections.is_empty() {
                     s.version_window = Some(VersionWindow::WhatsNew(notes));
@@ -1608,7 +1620,7 @@ impl Shell {
             (VersionWindow::Ready, update::State::Ready { version, .. } | update::State::Downloading { version, .. }) => {
                 update::Notes { version: version.clone(), ..Default::default() }
             }
-            _ => update::Notes::default(),
+            (VersionWindow::Ready, update::State::Idle) => update::Notes { version: self.update_tried.clone(), ..Default::default() },
         };
         let title = if ready { t!("version.ready", version = notes.version) } else { t!("version.whats_new", version = notes.version) };
         let date =
