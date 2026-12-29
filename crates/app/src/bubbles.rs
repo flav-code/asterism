@@ -44,6 +44,11 @@ fn issue_in(title: &str) -> Option<&str> {
     (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(issue)
 }
 
+/// The issue of a session: the one demo mode made up, else the one its name gives.
+pub fn issue_of(n: &Node) -> Option<&str> {
+    n.issue.as_deref().or_else(|| issue_in(&n.title))
+}
+
 fn worktree_work(n: &Node) -> Option<String> {
     n.worktree.as_ref().map(|w| format!("work:{}:{}:{w}", n.project, n.machine))
 }
@@ -54,7 +59,7 @@ pub fn work_of(n: &Node) -> Option<String> {
     if !state::is_session(n) {
         return None;
     }
-    issue_in(&n.title).map(|issue| format!("work:{}:{issue}", n.project)).or_else(|| worktree_work(n))
+    issue_of(n).map(|issue| format!("work:{}:{issue}", n.project)).or_else(|| worktree_work(n))
 }
 
 fn group(id: &str, sessions: &[&Node]) -> Option<Node> {
@@ -77,7 +82,7 @@ impl Bubbles {
             sessions.sort_by_key(|n| (n.last_at, &n.id));
             // A session whose name gives no issue goes with the ones of its worktree, whose names may give one.
             let issues: HashMap<String, String> =
-                sessions.iter().filter(|n| issue_in(&n.title).is_some()).filter_map(|n| Some((worktree_work(n)?, work_of(n)?))).collect();
+                sessions.iter().filter(|n| issue_of(n).is_some()).filter_map(|n| Some((worktree_work(n)?, work_of(n)?))).collect();
             for n in sessions {
                 if let Some(work) = work_of(n) {
                     works.entry(issues.get(&work).cloned().unwrap_or(work)).or_default().push(n);

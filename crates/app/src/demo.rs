@@ -125,6 +125,17 @@ fn tool(name: &str) -> String {
     if TOOLS.contains(&name) { name.into() } else { "Tool".into() }
 }
 
+/// What a session or subagent does with this tool, by its real name.
+fn detail(tool: &str, id: &str) -> String {
+    match tool {
+        "reply" => pick(SAYS, id),
+        "Bash" => "cargo test",
+        "Read" | "Edit" | "Write" => "src/lib.rs",
+        _ => "…",
+    }
+    .into()
+}
+
 fn agent_type(name: &str) -> String {
     if AGENT_TYPES.contains(&name) { name.into() } else { "custom-agent".into() }
 }
@@ -185,8 +196,9 @@ pub fn graph(g: &Graph) -> Graph {
     ids.sort_unstable();
     let titles: HashMap<String, String> = ids.iter().enumerate().map(|(i, id)| (id.to_string(), title(i * 157 + 11))).collect();
     for n in &mut g.nodes {
-        // The names that group sessions are made up too: what they give stays, as if each group were a worktree.
-        n.worktree = crate::bubbles::work_of(n);
+        // What groups sessions on the map is made up too, each apart from the other: they group as the real ones do.
+        let made = |name: &str| format!("{:x}", hash(name));
+        (n.issue, n.worktree) = (crate::bubbles::issue_of(n).map(made), n.worktree.as_deref().map(made));
         n.title = match n.kind {
             NodeKind::Agent => pick(AGENTS, &n.id).to_string(),
             NodeKind::Remote => "Session on another machine".to_string(),
@@ -199,12 +211,7 @@ pub fn graph(g: &Graph) -> Graph {
         (n.cwd, n.branch, n.profile, n.pid) = (None, None, None, None);
         n.prs.clear();
         if let Some(m) = n.now.as_mut() {
-            m.detail = match m.tool.as_str() {
-                "reply" => pick(SAYS, &n.id).to_string(),
-                "Bash" => "cargo test".into(),
-                "Read" | "Edit" | "Write" => "src/lib.rs".into(),
-                _ => "…".into(),
-            };
+            m.detail = detail(&m.tool, &n.id);
             m.tool = tool(&m.tool);
         }
     }
@@ -295,12 +302,7 @@ pub fn report(mut r: Report, real: &Graph) -> Report {
     for s in &mut r.sessions {
         (s.title, s.project) = named(s);
         if let Some(a) = s.activity.as_mut() {
-            // As `graph` says it of the session's last move.
-            a.detail = match a.tool.as_str() {
-                "Bash" => "cargo test".into(),
-                "Read" | "Edit" | "Write" => "src/lib.rs".into(),
-                _ => "…".into(),
-            };
+            a.detail = detail(&a.tool, &s.id);
             a.tool = tool(&a.tool);
         }
         // As the tab cuts the list: each process the agent started, and each detached one, holds what comes under it.
@@ -650,5 +652,51 @@ mod tests {
         }
         let names = |g: &Graph| g.nodes.iter().map(|n| n.machine.clone()).collect::<Vec<_>>();
         assert_eq!(names(&made), names(&graph(&real)));
+    }
+
+    #[test]
+    fn sessions_share_a_bubble_exactly_when_they_do_on_the_real_map() {
+        use crate::state::{Filters, visible};
+        let node = |id: &str, title: &str, worktree: Option<&str>, machine: &str, last_at: u64| -> Node {
+            serde_json::from_value(json!({ "id": id, "kind": "cli", "title": title, "project": "secret-shop",
+                "created_at": 1, "last_at": last_at, "archived": false, "live": false, "status": "offline", "status_at": 0,
+                "turns": 0, "scheduled": false, "prs": [], "worktree": worktree, "machine": machine }))
+            .unwrap()
+        };
+        let hour = 3_600_000;
+        let (old, new) = (hour, 10 * hour);
+        let real = Graph {
+            nodes: vec![
+                // One issue on two machines, and a session without it in its name in the worktree of one that has it.
+                node("here", "secret #12 Builder · Cart", Some("/secret/issue-12"), "", old),
+                node("there", "secret #12 Reviewer · Cart", Some("/secret/review"), "secret-box", new),
+                node("hand", "look at the secret cart", Some("/secret/issue-12"), "", new),
+                // One folder path on two machines, with two sessions on one of them.
+                node("fix1", "secret fix", Some("/secret/fix"), "", new),
+                node("fix2", "secret docs", Some("/secret/fix"), "", new),
+                node("fix3", "secret tests", Some("/secret/fix"), "secret-box", new),
+                node("alone", "a secret question", None, "", new),
+            ],
+            ..Graph::default()
+        };
+        let made = graph(&real);
+        let shown = format!("{made:?}");
+        assert!(!shown.contains("secret") && !shown.contains("#12"), "{shown}");
+
+        let groups = |g: &Graph, range_h: Option<f64>, grouped: bool| -> BTreeSet<Vec<String>> {
+            let v = visible(g, &Filters { range_h, ..Filters::default() }, new);
+            let b = crate::bubbles::Bubbles::new(g, &v, grouped, &Default::default());
+            b.nodes.iter().zip(b.holds).map(|(n, holds)| if holds.is_empty() { vec![n.id.clone()] } else { holds }).collect()
+        };
+        let sets =
+            |sets: &[&[&str]]| -> BTreeSet<Vec<String>> { sets.iter().map(|s| s.iter().map(|id| id.to_string()).collect()).collect() };
+        let all = sets(&[&["here", "hand", "there"], &["fix1", "fix2"], &["fix3"], &["alone"]]);
+        // Without the old session that names the issue, nothing tells that "hand" is about it.
+        let recent = sets(&[&["hand"], &["there"], &["fix1", "fix2"], &["fix3"], &["alone"]]);
+        for (range_h, expected) in [(None, all), (Some(2.0), recent)] {
+            assert_eq!(groups(&real, range_h, true), expected);
+            assert_eq!(groups(&made, range_h, true), expected);
+            assert_eq!(groups(&made, range_h, false), groups(&real, range_h, false));
+        }
     }
 }
