@@ -341,7 +341,8 @@ pub fn install() -> Result<(), String> {
     let tx = STATE.get().ok_or("no update is ready")?;
     let _one = CHECKING.blocking_lock();
     let file = ready(tx, &latest(), &folder(), &TOOLS)?;
-    apply(&file, &at).inspect_err(|_| drop(std::fs::remove_file(&file)))
+    let State::Ready { version, .. } = tx.borrow().clone() else { return Err("no update is ready".into()) };
+    apply(&file, &version, &at).inspect_err(|_| drop(std::fs::remove_file(&file)))
 }
 
 /// The update that waits, with its app unpacked. When that app is gone or changed, it is unpacked again from the file.
@@ -432,32 +433,64 @@ fn whole(app: &Path) -> bool {
 /// quit as running, and another Asterism may be: a plain `open` would only bring that one to the front.
 /// An old bundle that an earlier update could not delete (another account of the Mac installed it) keeps its name:
 /// this one is then moved aside as `.old.1.app`, or the next number that is free.
+/// The step that failed leaves the version and what it printed in the file `failed`, for the app that opens again.
 const SWAP: &str = r#"
-pid=$1 old=$2 new=$3 work=$4 base="${2%.app}.old" n=0
+pid=$1 old=$2 new=$3 work=$4 version=$5 failed=$6 base="${2%.app}.old" n=0
+try() { why=$("$@" 2>&1) || { why=${why:-"$1 failed ($?)"}; return 1; }; }
 while kill -0 "$pid" 2>/dev/null; do sleep 0.02; done
 rm -rf "$base.app" "$base".[0-9].app
 aside=$base.app
 while [ -e "$aside" ]; do n=$((n + 1)); aside=$base.$n.app; done
-if mv "$old" "$aside"; then
-    mv "$new" "$old" && open -n "$old" && { rm -rf "$aside" "$work"; exit; }
+if try mv "$old" "$aside"; then
+    try mv "$new" "$old" && try open -n "$old" && { rm -rf "$aside" "$work"; exit; }
     rm -rf "$old"
     mv "$aside" "$old"
 fi
+printf '%s\n' "$version" "$why" > "$failed"
 open -n "$old"
 rm -rf "$work"
 "#;
 
-/// The command that swaps the app unpacked from `file` with the bundle `at`, once the process `pid` has quit.
-fn swap(pid: u32, file: &Path, at: &Path) -> Command {
+/// The command that swaps the app unpacked from `file` with the bundle `at`, once the process `pid` has quit. When it
+/// can't, it says so in the file `failed`.
+fn swap(pid: u32, file: &Path, version: &str, at: &Path, failed: &Path) -> Command {
     let mut sh = Command::new("/bin/sh");
-    sh.args(["-c", SWAP, "swap", &pid.to_string()]).args([at, &unpacked(file), &work_of(file)]);
+    sh.args(["-c", SWAP, "swap", &pid.to_string()]).args([at, &unpacked(file), &work_of(file)]).arg(version).arg(failed);
     sh
 }
 
+/// An update that could not be put in place once the app had quit.
+#[derive(Debug, PartialEq)]
+pub struct Failed {
+    pub version: String,
+    pub why: String,
+}
+
+/// Where `SWAP` says why it failed: out of `downloads`, which is cleaned after a launch.
+fn failed_file() -> PathBuf {
+    crate::settings::data_dir().join("update-failed")
+}
+
+/// Why the update before this launch failed, if it did. Only an installed app asks: another has nothing to update.
+pub fn failed_before() -> Option<Failed> {
+    installed_at()?;
+    take_failed(&failed_file(), env!("CARGO_PKG_VERSION"))
+}
+
+/// Reads `file` and deletes it. When several Asterisms start at once, only the one that deletes it gets what it says.
+/// It says nothing to a version (`running`) that is the one it tried to install, or a newer one.
+fn take_failed(file: &Path, running: &str) -> Option<Failed> {
+    let text = std::fs::read(file);
+    std::fs::remove_file(file).ok()?;
+    let text = String::from_utf8_lossy(&text.ok()?).into_owned();
+    let (version, why) = text.split_once('\n')?;
+    newer(version, running).then(|| Failed { version: version.to_string(), why: why.trim().to_string() })
+}
+
 /// Puts the update `file` in place of the copy that is `at`, and starts the new version once this app has quit.
-fn apply(file: &Path, at: &Path) -> Result<(), String> {
+fn apply(file: &Path, version: &str, at: &Path) -> Result<(), String> {
     let mut start = if cfg!(target_os = "macos") {
-        swap(std::process::id(), file, at)
+        swap(std::process::id(), file, version, at, &failed_file())
     } else {
         // The installer waits for this app to quit, installs over this copy silently, then starts Asterism.
         let mut setup = Command::new(file);
@@ -667,10 +700,34 @@ mod tests {
         assert_eq!(reason(hdiutil), "hdiutil: attach failed - image not recognized");
     }
 
+    #[test]
+    fn a_failed_update_is_said_once_and_not_to_a_version_that_has_it() {
+        let dir = scratch("said");
+        let file = dir.join("update-failed");
+        assert_eq!(take_failed(&file, "0.1.25"), None, "there is none");
+        let said = |text: &[u8]| {
+            std::fs::write(&file, text).unwrap();
+            let said = take_failed(&file, "0.1.25");
+            assert!(!file.exists() && take_failed(&file, "0.1.25").is_none(), "only once");
+            said
+        };
+        let failed = |why: &str| Some(Failed { version: "0.1.26".into(), why: why.into() });
+        assert_eq!(said(b"0.1.26\nmv: no\nroom left\n"), failed("mv: no\nroom left"));
+        assert_eq!(said(b"0.1.26\nmv: caf\xe9\n"), failed("mv: caf\u{fffd}"));
+        for nothing in [&b"0.1.25\nmv: no\n"[..], b"0.1.9\nmv: no\n", b"", b"\n", b"\xff\xfe", b"0.1.26"] {
+            assert_eq!(said(nothing), None);
+        }
+        // One that can't be read.
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(take_failed(&file, "0.1.25"), None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// Runs the swap of "old" for "new", with `open` replaced by the shell `script`, after `prepare`. Gives what the
-    /// place of the bundle holds then, the texts of the bundles that were opened, and the names of all that is there.
+    /// place of the bundle holds then, the texts of the bundles that were opened, and the names of all that is there;
+    /// then what the app that opens again is told, by a version before this one.
     #[cfg(target_os = "macos")]
-    fn swapped(test: &str, script: &str, prepare: impl Fn(&Path, &Path)) -> (String, String, Vec<String>) {
+    fn swapped(test: &str, script: &str, prepare: impl Fn(&Path, &Path)) -> ((String, String, Vec<String>), Option<Failed>) {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch(test);
         // Quoted as it must be: a space, a quote and a dollar in the path.
@@ -699,14 +756,16 @@ cat "$2/text" >> '{}'
 
         let mut quit = Command::new("true").spawn().unwrap();
         quit.wait().unwrap();
-        swap(quit.id(), &file, &at).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).status().unwrap();
+        let failed = dir.join("update failed"); // a space, as in "Application Support"
+        swap(quit.id(), &file, "0.1.26", &at, &failed).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).status().unwrap();
         run("chmod", &["-R", "u+w", &apps.to_string_lossy()]).unwrap();
         let mut left: Vec<_> = std::fs::read_dir(&apps).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         left.sort();
         assert!(!work_of(&file).exists());
         let texts = (std::fs::read_to_string(at.join("text")).unwrap(), std::fs::read_to_string(log).unwrap(), left);
+        let told = take_failed(&failed, "0.1.25");
         std::fs::remove_dir_all(dir).ok();
-        texts
+        (texts, told)
     }
 
     #[cfg(target_os = "macos")]
@@ -717,17 +776,26 @@ cat "$2/text" >> '{}'
         let texts = |place: &str, opened: &str| (place.to_string(), opened.to_string(), vec!["Asterism.app".to_string()]);
         // The old one is still there when the new one opens.
         let there = r#"test "$(cat "${2%.app}.old.app/text")" = old"#;
-        assert_eq!(swapped("swap", there, |_, _| ()), texts("new", "new"));
+        assert_eq!(swapped("swap", there, |_, _| ()), (texts("new", "new"), None));
         // Left by a swap that was cut short: the old one must not be moved into it.
         let left = |apps: &Path, _: &Path| std::fs::create_dir_all(apps.join("Asterism.old.app/Contents")).unwrap();
-        assert_eq!(swapped("swap-left", there, left), texts("new", "new"));
+        assert_eq!(swapped("swap-left", there, left), (texts("new", "new"), None));
 
         let locked = |apps: &Path, _: &Path| std::fs::set_permissions(apps, std::fs::Permissions::from_mode(0o555)).unwrap();
-        assert_eq!(swapped("swap-locked", "", locked), texts("old", "old"));
         let gone = |_: &Path, file: &Path| std::fs::remove_dir_all(unpacked(file)).unwrap();
-        assert_eq!(swapped("swap-gone", "", gone), texts("old", "old"));
-        // The new one does not open.
-        assert_eq!(swapped("swap-refused", r#"grep -q old "$2/text""#, |_, _| ()), texts("old", "newold"));
+        let nothing = |_: &Path, _: &Path| ();
+        // The old one is back, and says what the step that failed printed; here, the new one that does not open.
+        let refused = r#"grep -q old "$2/text" || { echo "it is damaged" >&2; exit 1; }"#;
+        for (found, opened, why) in [
+            (swapped("swap-locked", "", locked), "old", "Permission denied"),
+            (swapped("swap-gone", "", gone), "old", "No such file or directory"),
+            (swapped("swap-refused", refused, nothing), "newold", "it is damaged"),
+            (swapped("swap-silent", r#"grep -q old "$2/text""#, nothing), "newold", "open failed (1)"),
+        ] {
+            let (left, told) = (found.0, found.1.unwrap());
+            assert_eq!(left, texts("old", opened));
+            assert!(told.version == "0.1.26" && told.why.contains(why), "{told:?}");
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -749,9 +817,9 @@ cat "$2/text" >> '{}'
         };
         // The old one is still there when the new one opens, and goes after.
         let there = r#"test "$(cat "${2%.app}.old.2.app/text")" = old"#;
-        assert_eq!(swapped("swap-stuck", there, left), texts("new", "new"));
+        assert_eq!(swapped("swap-stuck", there, left), (texts("new", "new"), None));
         // The new one does not open: the old one is put back.
-        assert_eq!(swapped("swap-stuck-refused", r#"grep -q old "$2/text""#, left), texts("old", "newold"));
+        assert_eq!(swapped("swap-stuck-refused", r#"grep -q old "$2/text""#, left).0, texts("old", "newold"));
     }
 
     #[cfg(target_os = "macos")]

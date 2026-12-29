@@ -128,6 +128,56 @@ mod tests {
         }
     }
 
+    /// The keys `src` passes to a call, each as written between its quotes. `call` is the call's text up to the opening
+    /// quote (`t!(` plus the quote). A call is not the end of a longer name: `format!` and `discount` are not calls,
+    /// `rust_i18n::t!` is.
+    fn keys_called<'a>(src: &'a str, call: &str) -> Vec<&'a str> {
+        src.match_indices(call)
+            .filter(|(i, _)| !src[..*i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_'))
+            .map(|(i, _)| {
+                let rest = &src[i + call.len()..];
+                &rest[..rest.find('"').unwrap()]
+            })
+            .collect()
+    }
+
+    /// The keys `src` names with `t!` or `count` that `en` lacks. A `count` key needs both its `.one` and its `.other`.
+    fn missing_keys(src: &str, en: &BTreeMap<String, String>) -> Vec<String> {
+        let mut missing = Vec::new();
+        for (call, plural) in [("t!(\"", false), ("count(\"", true)] {
+            for key in keys_called(src, call) {
+                let found = if plural {
+                    en.contains_key(&format!("{key}.one")) && en.contains_key(&format!("{key}.other"))
+                } else {
+                    en.contains_key(key)
+                };
+                if !found && !key.contains('{') {
+                    missing.push(key.to_string());
+                }
+            }
+        }
+        missing
+    }
+
+    #[test]
+    fn keys_called_finds_only_the_calls() {
+        let src =
+            "t!(\"a.b\"); rust_i18n::t!(\"a.c\"); (t!(\"a.d\")); format!(\"plain text\"); discount(\"a.e\", 1); i18n::count(\"a.f\", n);";
+        assert_eq!(keys_called(src, "t!(\""), vec!["a.b", "a.c", "a.d"]);
+        assert_eq!(keys_called(src, "count(\""), vec!["a.f"]);
+    }
+
+    #[test]
+    fn missing_keys_reports_a_key_that_en_lacks() {
+        let en = BTreeMap::from([
+            ("a.b".to_string(), "x".to_string()),
+            ("c.one".to_string(), "1".to_string()),
+            ("c.other".to_string(), "2".to_string()),
+        ]);
+        let src = "t!(\"a.b\"); t!(\"no.such\"); count(\"c\", 2); count(\"d\", 1); format!(\"plain text\");";
+        assert_eq!(missing_keys(src, &en), vec!["no.such", "d"]);
+    }
+
     /// Each key the code names with `t!` or `count` exists, so no raw key ever shows in the window.
     #[test]
     fn every_key_in_the_code_exists() {
@@ -143,19 +193,8 @@ mod tests {
                 continue;
             }
             let src = std::fs::read_to_string(&p).unwrap();
-            for (call, plural) in [("t!(\"", false), ("count(\"", true)] {
-                for (i, _) in src.match_indices(call) {
-                    let rest = &src[i + call.len()..];
-                    let key = &rest[..rest.find('"').unwrap()];
-                    let found = if plural {
-                        en.contains_key(&format!("{key}.one")) && en.contains_key(&format!("{key}.other"))
-                    } else {
-                        en.contains_key(key)
-                    };
-                    if !found && !key.contains('{') {
-                        missing.push(format!("{}: {key}", p.strip_prefix(root()).unwrap().display()));
-                    }
-                }
+            for key in missing_keys(&src, &en) {
+                missing.push(format!("{}: {key}", p.strip_prefix(root()).unwrap().display()));
             }
         }
         assert!(missing.is_empty(), "not in en.json: {missing:#?}");

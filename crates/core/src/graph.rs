@@ -1167,16 +1167,17 @@ impl Follower {
 /// Builds the map again and again from the files under `home`: a few times a second while the history is first read,
 /// then every 2 s. `send` gets each map that shows something new, with the latest usage, and returns false to stop. With a
 /// `cache` file, what was read is kept there and the next call starts from it. `prices` is asked at each step for those
-/// in use; none keeps those the usage was counted with.
+/// in use; none keeps those the usage was counted with. `desktop` reads the desktop app's sessions, with its clones if any.
 pub fn follow(
     home: &Path,
+    desktop: DesktopStore,
     cache: Option<&Path>,
     prices: impl Fn() -> Option<Arc<Prices>>,
     mut send: impl FnMut(Arc<Graph>, Arc<UsageView>) -> bool,
 ) {
     // The first map waits for the saved history and for the desktop app's sessions: both are read at the same time, and
     // the first step decodes only what changed since.
-    let (mut host, mut f) = (HostSampler::default(), Follower::new(Visualizer::default()));
+    let (mut host, mut f) = (HostSampler::default(), Follower { store: desktop, ..Follower::new(Visualizer::default()) });
     std::thread::scope(|s| {
         let restored = cache.map(|path| s.spawn(|| Visualizer::restore(path)));
         f.store.refresh(home);
@@ -1208,7 +1209,7 @@ pub fn follow(
             (kept, kept_at, worktrees) = (f.viz.transcripts.read_bytes(), Instant::now(), known);
         }
         if f.usage.ready && f.next.is_none() {
-            std::thread::sleep(STEP_EVERY);
+            std::thread::sleep(f.store.wait(STEP_EVERY));
         } else {
             f.read_on();
         }
@@ -1699,6 +1700,7 @@ mod tests {
         let (mut sent, mut last) = (0, Arc::new(UsageView::default()));
         follow(
             &home,
+            DesktopStore::default(),
             None,
             || None,
             |_, usage| {
@@ -2124,7 +2126,7 @@ mod tests {
         // `follow` puts the new count on disk as soon as it is there, before the next map.
         let (given, mut counted) = (Arc::new(prices("2026-12-25", Some(5e-6))), 0);
         let asked = || Some(given.clone());
-        follow(&home, Some(&cache), asked, |_, usage| {
+        follow(&home, DesktopStore::default(), Some(&cache), asked, |_, usage| {
             if usage.prices_date == given.date {
                 counted += 1;
                 // Another map only comes for something new.
@@ -2152,6 +2154,7 @@ mod tests {
         let (mut maps, mut last) = (0, Arc::new(Graph::default()));
         follow(
             &home,
+            DesktopStore::default(),
             Some(&cache),
             || None,
             |g, _| {

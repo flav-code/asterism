@@ -136,7 +136,7 @@ fn serve(args: &[String]) -> ! {
     let cache = home.join(".cache/asterism/history.json");
     let cache = cache.parent().is_some_and(Path::is_dir).then_some(cache.as_path());
     let prices = || prices.lock().expect("no thread panics while holding it").clone();
-    asterism_core::graph::follow(&home, cache, prices, |graph, usage| {
+    asterism_core::graph::follow(&home, Default::default(), cache, prices, |graph, usage| {
         // While the history is first read, the map changes at every step: once a second is enough.
         if !usage.ready && sent.elapsed() < Duration::from_secs(1) {
             return true;

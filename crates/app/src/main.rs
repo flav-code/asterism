@@ -29,6 +29,7 @@ mod update;
 
 rust_i18n::i18n!("../../locales", fallback = "en");
 
+use asterism_core::desktop::DesktopStore;
 use asterism_core::{Monitor, Report};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
@@ -45,12 +46,16 @@ fn main() {
         return;
     }
     let (tx, rx) = tokio::sync::watch::channel(None::<Arc<Report>>);
+    // Both threads show the desktop app's sessions: its files are listed and decoded once for the two.
+    let desktop = DesktopStore::default();
+    let for_machine = desktop.clone();
     std::thread::Builder::new()
         .name("machine".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime");
             rt.block_on(async move {
                 let mut monitor = Monitor::default();
+                monitor.desktop = for_machine;
                 monitor.sample().await; // only sets the CPU baseline: the first report comes half a second later
                 let mut wait = Duration::from_millis(500);
                 loop {
@@ -58,7 +63,7 @@ fn main() {
                     if tx.send(Some(Arc::new(monitor.sample().await))).is_err() {
                         break;
                     }
-                    wait = SAMPLE_EVERY;
+                    wait = monitor.desktop.wait(SAMPLE_EVERY);
                 }
             });
         })
@@ -79,6 +84,7 @@ fn main() {
             };
             asterism_core::graph::follow(
                 &home,
+                desktop,
                 cache.as_deref(),
                 || Some(prices::current()),
                 |graph, usage| gtx.send(Some(machines::merged(graph, usage))).is_ok(),
