@@ -5,10 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -100,6 +101,21 @@ struct Projects {
     named: HashMap<String, String>,
     /// Those that git named, now or at an earlier launch.
     by_git: HashMap<String, String>,
+    /// What the disk just said of the folders looked at and of their parents, and since when. At launch thousands of
+    /// folders are named at once: they share most of their parents, and many are gone.
+    looked: HashMap<PathBuf, Looked>,
+    looked_at: Option<Instant>,
+}
+
+/// How long `Projects` takes the disk at its word: it is for the folders asked for together, not for later ones.
+const LOOKED_FOR: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Default)]
+struct Looked {
+    /// It is not there, and so nothing under it is.
+    missing: bool,
+    /// The worktree that holds it, and the name of its clone.
+    worktree: Option<(PathBuf, String)>,
 }
 
 impl Projects {
@@ -109,7 +125,14 @@ impl Projects {
         if let Some(project) = self.named.get(cwd) {
             return project.clone();
         }
-        if let Some((worktree, repository)) = repository_of(folder_of(cwd)) {
+        if self.looked_at.is_none_or(|t| t.elapsed() > LOOKED_FOR) {
+            self.looked.clear();
+            self.looked_at = Some(Instant::now());
+        }
+        let folder = folder_of(cwd);
+        if folder.is_absolute()
+            && let Some((worktree, repository)) = look(folder, &mut self.looked).worktree
+        {
             // The worktree's own folder too: it tells that two folders inside it are of the same one.
             self.by_git.insert(worktree.to_string_lossy().into_owned(), repository.clone());
             self.by_git.insert(cwd.to_string(), repository);
@@ -142,24 +165,39 @@ fn folder_of(cwd: &str) -> &Path {
     Path::new(cwd.trim_end_matches(['/', '\\']))
 }
 
-/// The worktree that holds this folder, and the name of its clone. A worktree's `.git` is a file that leads to
-/// `<clone>/.git/worktrees/<name>`; a submodule's leads elsewhere, and the worktree may be further up.
-fn repository_of(folder: &Path) -> Option<(&Path, String)> {
-    for dir in folder.ancestors().filter(|d| d.is_absolute()) {
-        let dot_git = dir.join(".git");
-        let Ok(found) = fs::metadata(&dot_git) else { continue };
-        if found.is_dir() {
-            return None; // a clone, not a worktree
-        }
-        let Ok(text) = fs::read_to_string(&dot_git) else { continue };
-        let Some(git_dir) = text.lines().find_map(|l| l.strip_prefix("gitdir:")) else { continue };
-        let git_dir = dir.join(git_dir.trim()); // it may be relative to the worktree
-        let Some(worktrees) = git_dir.parent().filter(|p| p.ends_with(".git/worktrees")) else { continue };
-        let clone = worktrees.parent()?.parent()?;
-        let clone = fs::canonicalize(clone).unwrap_or_else(|_| clone.to_path_buf());
-        return Some((dir, clone.file_name()?.to_string_lossy().into_owned()));
+/// What the disk says of a folder, `looked` being what it said of others. Its parents are looked at first, each once: a
+/// look can take tens of ms (macOS asks its directory service about each one under `/home`).
+fn look(folder: &Path, looked: &mut HashMap<PathBuf, Looked>) -> Looked {
+    if let Some(known) = looked.get(folder) {
+        return known.clone();
     }
-    None
+    let mut found = folder.parent().map(|p| look(p, looked)).unwrap_or_default();
+    if !found.missing {
+        let gone = |e: std::io::Error| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+        found.missing = fs::metadata(folder).is_err_and(gone);
+    }
+    if !found.missing
+        && let Some(here) = git_in(folder)
+    {
+        found.worktree = here.map(|clone| (folder.to_path_buf(), clone));
+    }
+    looked.insert(folder.to_path_buf(), found.clone());
+    found
+}
+
+/// What a folder's own `.git` says: `Some(None)` for a clone, the clone's name for a worktree, and None when it does not
+/// tell. A worktree's `.git` is a file that leads to `<clone>/.git/worktrees/<name>`; a submodule's leads elsewhere, and
+/// the worktree may be further up.
+fn git_in(dir: &Path) -> Option<Option<String>> {
+    let dot_git = dir.join(".git");
+    if fs::metadata(&dot_git).ok()?.is_dir() {
+        return Some(None);
+    }
+    let text = fs::read_to_string(&dot_git).ok()?;
+    let git_dir = dir.join(text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim()); // it may be relative to the worktree
+    let clone = git_dir.parent().filter(|p| p.ends_with(".git/worktrees"))?.parent()?.parent()?;
+    let clone = fs::canonicalize(clone).unwrap_or_else(|_| clone.to_path_buf());
+    Some(clone.file_name().map(|n| n.to_string_lossy().into_owned()))
 }
 
 /// The project as the path alone tells it: the folder's name, or the repository's under `.claude/worktrees`, or the
@@ -512,5 +550,31 @@ mod tests {
             assert_eq!((seen.name(folder), later.name(folder)), (project.into(), project.into()), "{folder}");
         }
         assert_eq!((later.worktree(&deep), later.worktree(&beside)), (Some(beside.clone()), Some(beside)));
+    }
+    /// Folders named together share what the disk said of their parents, for a moment: later ones are looked at again.
+    #[test]
+    fn folders_named_together_are_named_as_each_alone() {
+        let root = std::env::temp_dir().join(format!("asterism-together-test-{}", std::process::id()));
+        let at = |path: &str| root.join(path).to_str().unwrap().to_string();
+        for dir in ["app/.git", "w/one/src", "w/one/clone/.git", "w/odd/.git"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("w/one/.git"), format!("gitdir: {}\n", at("app/.git/worktrees/one"))).unwrap();
+        fs::write(root.join("w/one/file"), "").unwrap();
+        // Parents after and before what they hold, and folders that are not there, under one that is or is not.
+        let folders =
+            ["w/one/gone/x/y", "w/one/src", "w/one/clone/gone", "w/one", "w/one/file/x", "w/odd", "app/src", "no/a/b", "no/a", "no"];
+        let mut together = Projects::default();
+        for f in folders.map(at) {
+            assert_eq!(together.name(&f), Projects::default().name(&f), "{f}");
+        }
+        assert_eq!(folders.map(|f| together.name(&at(f))), ["app", "app", "gone", "app", "app", "odd", "src", "b", "a", "no"]);
+
+        // A worktree made where nothing was a moment ago.
+        fs::create_dir_all(root.join("no/two")).unwrap();
+        fs::write(root.join("no/two/.git"), format!("gitdir: {}\n", at("app/.git/worktrees/two"))).unwrap();
+        together.looked_at = Instant::now().checked_sub(LOOKED_FOR * 2);
+        assert_eq!((together.name(&at("no/two")), together.worktree(&at("no/two"))), ("app".into(), Some(at("no/two"))));
+        fs::remove_dir_all(&root).unwrap();
     }
 }

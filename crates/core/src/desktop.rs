@@ -1,6 +1,9 @@
 //! The desktop app's session files (`local_<id>.json`, one per session, in each app profile). They are large
 //! (they hold turn reports), so each is decoded once into the few fields used here, and again only when it changes.
-use serde_json::Value;
+use crate::threads;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -171,6 +174,18 @@ fn files(home: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
+/// A session file without its two biggest fields, nearly all of its bytes, which nothing here uses: they are skipped, not
+/// decoded.
+#[derive(Deserialize)]
+struct File {
+    #[serde(rename = "remoteMcpServersConfig")]
+    _servers: Option<IgnoredAny>,
+    #[serde(rename = "promptAppendSnapshot")]
+    _prompt: Option<IgnoredAny>,
+    #[serde(flatten)]
+    used: Map<String, Value>,
+}
+
 #[derive(Default)]
 pub struct DesktopStore {
     /// By path: the sessions come in the same order each time.
@@ -188,17 +203,22 @@ struct Decoded {
 impl DesktopStore {
     /// Brings every file up to date (decoding only the changed ones) and returns all sessions.
     pub fn refresh(&mut self, home: &Path) -> Vec<DesktopSession> {
-        let mut seen = HashSet::new();
+        let (mut seen, mut changed) = (HashSet::new(), Vec::new());
         for (f, profile) in files(home) {
             let Ok(md) = fs::metadata(&f) else { continue };
             let modified = md.modified().ok();
             let unchanged = self.files.get(&f).is_some_and(|d| d.modified == modified && d.size == md.len());
             if !unchanged {
-                let parsed = fs::read(&f).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| parse(&v, &profile));
-                self.files.insert(f.clone(), Decoded { modified, size: md.len(), session: parsed });
+                changed.push((f.clone(), profile, modified, md.len()));
             }
             seen.insert(f);
         }
+        // At launch that is all of them, and the first map waits for them.
+        self.files.extend(threads::each(threads::most(), &changed, |(f, profile, modified, size)| {
+            let read = fs::read(f).ok().and_then(|b| serde_json::from_slice::<File>(&b).ok());
+            let session = read.and_then(|f| parse(&Value::Object(f.used), profile));
+            (f.clone(), Decoded { modified: *modified, size: *size, session })
+        }));
         self.files.retain(|f, _| seen.contains(f));
         self.files.values().filter_map(|d| d.session.clone()).collect()
     }
@@ -215,5 +235,66 @@ mod tests {
         assert_eq!(ssh(serde_json::json!({ "sshHost": "box" })).as_deref(), Some("box"));
         assert_eq!(ssh(serde_json::json!({ "sshHost": "me@10.0.0.2", "name": "build box" })).as_deref(), Some("build box"));
         assert_eq!(ssh(Value::Null), None);
+    }
+    /// The files are decoded on several threads, and folders share what the disk said of their parents: the sessions, their
+    /// order and their projects are those of files read one after the other, whole.
+    #[test]
+    #[cfg(not(windows))] // the app's folder comes from the environment there, not from `home`
+    fn many_files_together_give_what_each_gives_alone() {
+        let home = std::env::temp_dir().join(format!("asterism-desktop-test-{}", std::process::id()));
+        for dir in ["src/api/.git", "w/issue-1/crates/core", "w/issue-1/vendor/lib/.git"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let git_dir = home.join("src/api/.git/worktrees/issue-1");
+        fs::write(home.join("w/issue-1/.git"), format!("gitdir: {}\n", git_dir.display())).unwrap();
+        let folders = [
+            ("src/api", "api"),
+            ("w/issue-1", "api"),
+            ("w/issue-1/crates/core", "api"),
+            ("w/issue-1/vendor/lib", "lib"),
+            ("w/issue-1/gone/deeper", "api"),
+            ("gone/site", "site"),
+            ("gone/site/pages", "pages"),
+        ];
+        let mut projects = std::collections::HashMap::new();
+        let data = app_data_dirs(&home).remove(0);
+        for i in 0..200_usize {
+            let dir = data.join(["Claude", "Claude-3"][i % 2]).join(format!("claude-code-sessions/a{}/b", i % 3));
+            fs::create_dir_all(&dir).unwrap();
+            let (id, (folder, project)) = (format!("local_{i:03}"), folders[i % folders.len()]);
+            let text = match i % 10 {
+                7 => format!(r#"{{"sessionId":"{id}","title":"cut"#),
+                8 => r#"{"title":"No id"}"#.into(),
+                _ => {
+                    projects.insert(id.clone(), project);
+                    serde_json::json!({ "sessionId": id, "title": format!("Session {i}"), "cwd": home.join(folder), "createdAt": i,
+                        "cliSessionId": format!("s{i}"), "prs": [{ "prNumber": i, "state": "open" }], "isArchived": i % 4 == 0,
+                        "remoteMcpServersConfig": vec!["x".repeat(900); i % 50], "promptAppendSnapshot": null })
+                    .to_string()
+                }
+            };
+            // Not in the order of their names.
+            fs::write(dir.join(format!("local_{:03}.json", i * 37 % 200)), text).unwrap();
+        }
+        let mut paths = files(&home);
+        paths.sort();
+        let alone = paths.iter().filter_map(|(f, profile)| parse(&serde_json::from_slice(&fs::read(f).unwrap()).ok()?, profile));
+        let alone: Vec<DesktopSession> = alone.collect();
+        let mut store = DesktopStore::default();
+        let together = store.refresh(&home);
+        assert_eq!((alone.len(), format!("{alone:?}")), (160, format!("{together:?}")));
+
+        let map = crate::graph::Visualizer::default().build(&home, &together, &[], 1_800_000_000_000);
+        let on_map: Vec<_> = map.nodes.iter().map(|n| (n.id.as_str(), n.project.as_str())).collect();
+        assert_eq!(on_map, alone.iter().map(|d| (d.id.as_str(), projects[&d.id])).collect::<Vec<_>>());
+
+        // Later, only a file that changed is decoded: this one is known by another title than the one it holds.
+        let (path, known) = store.files.iter_mut().find(|(_, d)| d.session.is_some()).unwrap();
+        known.session.as_mut().unwrap().title = "Known".into();
+        let (path, text) = (path.clone(), fs::read_to_string(path).unwrap());
+        assert_eq!(store.refresh(&home)[0].title, "Known");
+        fs::write(&path, text.replace("Session", "Changed session")).unwrap();
+        assert!(store.refresh(&home)[0].title.starts_with("Changed"));
+        fs::remove_dir_all(&home).unwrap();
     }
 }
