@@ -1,10 +1,11 @@
-//! Demo mode (snapshot builds, `MDB_DEMO=1`): the real map, with every name made up. Session titles, projects,
-//! branches, folders, messages and commands are replaced by invented ones (the same session always gets the same),
-//! so screenshots show the shape of real work without saying what it is.
+//! Demo mode (snapshot builds, `MDB_DEMO=1`): the real map and usage, with every name made up. Session titles,
+//! projects, branches, folders, messages, commands and tools are replaced by invented ones (the same session always
+//! gets the same), so screenshots show the shape of real work without saying what it is.
 use asterism_core::accounts::{Account, Limit, Status, Window};
-use asterism_core::graph::{Graph, NodeKind};
-use std::collections::HashMap;
+use asterism_core::graph::{Graph, Node, NodeKind, UsageView};
+use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 
 /// Titles are a verb and a thing: 12 × 30 = 360 different ones, so sessions rarely share one.
@@ -49,10 +50,23 @@ const PROJECTS: &[&str] = &["web", "api", "mobile", "infra", "docs", "design", "
 const SAYS: &[&str] =
     &["Status update", "Review done, two comments", "Tests pass", "Need a decision on the schema", "Merged", "Found the cause"];
 
-fn pick<'a>(list: &'a [&'a str], key: &str) -> &'a str {
+fn hash(key: &str) -> usize {
     let mut h = DefaultHasher::new();
     key.hash(&mut h);
-    list[(h.finish() % list.len() as u64) as usize]
+    h.finish() as usize
+}
+
+fn pick<'a>(list: &'a [&'a str], key: &str) -> &'a str {
+    list[hash(key) % list.len()]
+}
+
+fn title(k: usize) -> String {
+    let k = k % (VERBS.len() * THINGS.len());
+    format!("{} {}", VERBS[k % VERBS.len()], THINGS[k / VERBS.len()])
+}
+
+fn tool(name: &str) -> String {
+    if TOOLS.contains(&name) { name.into() } else { "Tool".into() }
 }
 
 pub fn on() -> bool {
@@ -102,15 +116,7 @@ pub fn graph(g: &Graph) -> Graph {
     let mut ids: Vec<&str> =
         g.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Desktop | NodeKind::Cli)).map(|n| n.id.as_str()).collect();
     ids.sort_unstable();
-    let count = VERBS.len() * THINGS.len();
-    let titles: HashMap<String, String> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| {
-            let k = (i * 157 + 11) % count;
-            (id.to_string(), format!("{} {}", VERBS[k % VERBS.len()], THINGS[k / VERBS.len()]))
-        })
-        .collect();
+    let titles: HashMap<String, String> = ids.iter().enumerate().map(|(i, id)| (id.to_string(), title(i * 157 + 11))).collect();
     for n in &mut g.nodes {
         // The names that group sessions are made up too: what they give stays, as if each group were a worktree.
         n.worktree = crate::bubbles::work_of(n);
@@ -130,7 +136,7 @@ pub fn graph(g: &Graph) -> Graph {
                 "Read" | "Edit" | "Write" => "src/lib.rs".into(),
                 _ => "…".into(),
             };
-            m.tool = if TOOLS.contains(&m.tool.as_str()) { m.tool.clone() } else { "Tool".into() };
+            m.tool = tool(&m.tool);
         }
     }
     for m in &mut g.messages {
@@ -138,4 +144,70 @@ pub fn graph(g: &Graph) -> Graph {
         (m.summary, m.text, m.note) = (said.clone(), said, String::new());
     }
     g
+}
+
+/// The same usage with every name made up: a session on the map (`g`, as [`graph`] gave it) is named as it is there,
+/// any other from its id.
+pub fn usage(u: &UsageView, g: &Graph) -> UsageView {
+    let mut u = u.clone();
+    let map: HashMap<&str, &Node> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    for s in &mut u.sessions {
+        (s.title, s.project) = match map.get(s.id.as_str()) {
+            Some(n) => (n.title.clone(), n.project.clone()),
+            None => (title(hash(&s.id)), pick(PROJECTS, &s.id).to_string()),
+        };
+    }
+    let mut tools = BTreeMap::new();
+    for (name, n) in std::mem::take(&mut u.tools) {
+        *tools.entry(tool(&name)).or_insert(0) += n;
+    }
+    u.tools = tools.into_iter().collect();
+    u.tools.sort_by_key(|t| Reverse(t.1));
+    u
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asterism_core::graph::SessionUsage;
+    use serde_json::json;
+
+    #[test]
+    fn the_usage_has_no_real_name_and_names_the_sessions_as_the_map_does() {
+        let node = |id: &str, title: &str| -> Node {
+            serde_json::from_value(json!({ "id": id, "kind": "cli", "title": title, "project": "secret-project",
+                "created_at": 0, "last_at": 0, "archived": false, "live": false, "status": "offline", "status_at": 0,
+                "turns": 0, "scheduled": false, "prs": [] }))
+            .unwrap()
+        };
+        let session = |id: &str| SessionUsage {
+            id: id.into(),
+            title: format!("secret title {id}"),
+            project: "secret-project".into(),
+            kind: NodeKind::Cli,
+            days: BTreeMap::from([("2026-01-01".to_string(), [1.0, 2.0, 3.0, 0.5])]),
+            hours: BTreeMap::new(),
+        };
+        let g = Graph { nodes: vec![node("cli:a", "secret title cli:a"), node("cli:b", "secret title cli:b")], ..Graph::default() };
+        let tools = [("secret_deploy", 6), ("Bash", 5), ("secret_query", 4), ("Read", 1)];
+        let u = UsageView {
+            sessions: ["cli:a", "cli:b", "cli:gone"].map(session).into(),
+            tools: tools.map(|(t, n)| (t.to_string(), n)).into(),
+            ..UsageView::default()
+        };
+        let map = graph(&g);
+        let made = usage(&u, &map);
+        let shown = format!("{map:?} {made:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        for (s, n) in made.sessions.iter().zip(&map.nodes) {
+            assert_eq!((&s.title, &s.project), (&n.title, &n.project));
+        }
+        let gone = &made.sessions[2];
+        assert!(!gone.title.is_empty() && PROJECTS.contains(&gone.project.as_str()));
+        // Always the same for the same session, whatever else is on the map.
+        let alone = usage(&u, &Graph::default());
+        assert_eq!((&alone.sessions[2].title, &alone.sessions[2].project), (&gone.title, &gone.project));
+        assert_eq!(made.tools, [("Tool".to_string(), 10), ("Bash".to_string(), 5), ("Read".to_string(), 1)]);
+        assert!(made.sessions.iter().zip(&u.sessions).all(|(a, b)| (&a.id, &a.days) == (&b.id, &b.days)));
+    }
 }
