@@ -448,6 +448,7 @@
     "new": "New",
     "fixed": "Fixed",
     "restart": "Yes, restart",
+    "installing": "Installing…",
     "later": "Not now",
     "on_github": "See this release on GitHub",
     "whats_new_link": "What's new",

@@ -176,7 +176,8 @@ pub struct Shell {
     /// The window about a version, over the app: a new one to install, or what the one just installed brings.
     version_window: Option<VersionWindow>,
     version_focus: FocusHandle,
-    /// Why the update could not be installed, said in its window.
+    /// The update is being installed (downloaded again first, at times), or why it could not be, said in its window.
+    update_installing: bool,
     update_failed: Option<String>,
     /// "What's new" of the settings: its notes are being asked, or why they could not be had.
     notes_loading: bool,
@@ -354,6 +355,7 @@ impl Shell {
             update_answer: None,
             version_window: None,
             version_focus: cx.focus_handle(),
+            update_installing: false,
             update_failed: None,
             notes_loading: false,
             notes_failed: None,
@@ -1534,6 +1536,25 @@ impl Shell {
             .child(div().pt(px(14.0)).border_t_1().border_color(line()).flex().child(div().flex_1()).child(reset(Kept::Everything, cx)))
     }
 
+    /// "Yes, restart": installs the update that waits, and quits for the new version to start.
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        (self.update_installing, self.update_failed) = (true, None);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let done = cx.background_executor().spawn(async { update::install() }).await;
+            this.update(cx, |s, cx| match done {
+                Ok(()) => cx.quit(),
+                Err(why) => {
+                    // The window comes back if it was closed meanwhile.
+                    (s.update_installing, s.version_window, s.update_failed) = (false, Some(VersionWindow::Ready), Some(why));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// "What's new" of the settings: asks this version's notes from GitHub and shows them in the version window.
     fn show_whats_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.notes_loading {
@@ -1577,7 +1598,7 @@ impl Shell {
         let ready = matches!(which, VersionWindow::Ready);
         let notes = match (which, &self.update) {
             (VersionWindow::WhatsNew(notes), _) => notes.clone(),
-            (VersionWindow::Ready, update::State::Ready { version, .. }) => {
+            (VersionWindow::Ready, update::State::Ready { version, .. } | update::State::Downloading { version, .. }) => {
                 update::Notes { version: version.clone(), ..Default::default() }
             }
             _ => update::Notes::default(),
@@ -1652,23 +1673,26 @@ impl Shell {
                 .when(!primary, |d| d.border_color(line()).text_color(muted()).hover(|s| s.bg(panel_hi()).text_color(text())))
                 .child(label)
         };
-        let buttons = if ready {
+        // While it downloads or installs, how far it is stands in place of the buttons.
+        let busy = match &self.update {
+            update::State::Downloading { version, done } if ready => {
+                Some(t!("shell.update.downloading", version = version, percent = format!("{:.0}", done * 100.0)))
+            }
+            _ => (ready && self.update_installing).then(|| t!("version.installing")),
+        };
+        let buttons = if let Some(busy) = busy {
+            div().h(px(32.0)).flex().items_center().text_size(px(13.0)).text_color(muted()).child(busy.into_owned())
+        } else if ready {
             div()
                 .flex()
                 .gap(px(8.0))
                 .child(
                     button("version-later", t!("version.later").into_owned(), false).on_click(cx.listener(move |s, _, _, cx| close(s, cx))),
                 )
-                .child(button("version-restart", t!("version.restart").into_owned(), true).on_click(cx.listener(|s, _, _, cx| {
-                    let update::State::Ready { file, .. } = &s.update else { return };
-                    match update::apply(file) {
-                        Ok(()) => cx.quit(),
-                        Err(why) => {
-                            s.update_failed = Some(why);
-                            cx.notify();
-                        }
-                    }
-                })))
+                .child(
+                    button("version-restart", t!("version.restart").into_owned(), true)
+                        .on_click(cx.listener(|s, _, _, cx| s.install_update(cx))),
+                )
         } else {
             div()
                 .flex()
