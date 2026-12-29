@@ -29,7 +29,8 @@ pub struct Monitor {
     host: host::HostSampler,
     docker: docker::DockerSampler,
     sessions: sessions::SessionReader,
-    desktop: desktop::DesktopStore,
+    /// Its own, unless it is given a clone of another reader's.
+    pub desktop: desktop::DesktopStore,
     home: PathBuf,
     /// Transcript → (its size when read, what it showed): a transcript is read again only when it grows.
     tails: HashMap<PathBuf, (u64, sessions::Tail)>,

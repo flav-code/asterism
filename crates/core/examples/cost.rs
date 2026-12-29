@@ -1,6 +1,6 @@
 //! Where a sample's time goes: `cargo run --release -p asterism-core --example cost`.
 use asterism_core::{desktop::DesktopStore, docker::DockerSampler, host::HostSampler, sessions};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -9,6 +9,7 @@ async fn main() {
     let (mut host, mut docker, mut reader, mut store) =
         (HostSampler::default(), DockerSampler::default(), sessions::SessionReader::default(), DesktopStore::default());
     for round in 0..3 {
+        tokio::time::sleep(Duration::from_secs(1)).await; // sooner, the store gives again what it has
         let t = Instant::now();
         let procs = host.processes();
         let a = t.elapsed();
