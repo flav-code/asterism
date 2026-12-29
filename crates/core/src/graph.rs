@@ -404,20 +404,26 @@ struct Titled {
     kind: NodeKind,
 }
 
-/// What a `Visualizer` read, as it is kept on disk. The version is the app's: another one reads the history again,
-/// since it may count it differently.
+/// How the history is read and counted, as a number kept with it: a file with another one is read again. Raise it when a
+/// change makes what is saved wrong or incomplete: what `transcripts.rs` or `usage.rs` read, count or keep. Not for new
+/// prices: `Follower::reprice` sees to them. What came from transcripts that are gone is lost each time it goes up.
+const HISTORY_FORMAT: u32 = 1;
+
+/// What a `Visualizer` read, as it is kept on disk.
 #[derive(Serialize)]
 struct Save<'a> {
-    version: &'a str,
+    format: u32,
     worktrees: HashMap<String, String>,
     transcripts: &'a Transcripts,
     usage: &'a Usage,
 }
 
-/// The part of a `Save` that any version can use: what git said of the worktrees, which may be deleted since.
+/// The part of a `Save` that any format has: what git said of the worktrees, which may be deleted since.
 #[derive(Deserialize)]
 struct SavedByAny {
-    version: String,
+    format: Option<u32>,
+    /// The app's, up to 0.1.25, which had no format number.
+    version: Option<String>,
     #[serde(default)]
     worktrees: HashMap<String, String>,
 }
@@ -433,12 +439,7 @@ impl Visualizer {
     /// False when it could not be written, which costs only that next read.
     pub fn save(&self, path: &Path) -> bool {
         let tmp = path.with_extension("tmp");
-        let save = Save {
-            version: env!("CARGO_PKG_VERSION"),
-            worktrees: sessions::worktrees(),
-            transcripts: &self.transcripts,
-            usage: &self.usage,
-        };
+        let save = Save { format: HISTORY_FORMAT, worktrees: sessions::worktrees(), transcripts: &self.transcripts, usage: &self.usage };
         let written = fs::File::create(&tmp).ok().and_then(|f| {
             let mut out = std::io::BufWriter::new(f);
             serde_json::to_writer(&mut out, &save).ok()?;
@@ -449,25 +450,20 @@ impl Visualizer {
     }
 
     /// A visualizer that already knows what `save` kept in `path`. It starts from nothing instead when there is no
-    /// such file, when another version wrote it, or when a transcript that counted replies is gone: what that one
-    /// added to the totals cannot be taken back out. A transcript gone without a counted reply is only forgotten:
-    /// sessions that never answered come and go all day.
+    /// such file or when it has another format. A transcript that is gone keeps what it counted: those tokens were
+    /// spent. Gone without a counted reply, it is forgotten: sessions that never answered come and go all day.
     #[must_use]
     pub fn restore(path: &Path) -> Visualizer {
         let bytes = fs::read(path).unwrap_or_default();
         let Ok(any) = serde_json::from_slice::<SavedByAny>(&bytes) else { return Visualizer::default() };
         sessions::remember_worktrees(any.worktrees);
-        if any.version != env!("CARGO_PKG_VERSION") {
+        // 0.1.25 counted as format 1 does.
+        let format = any.format.or((any.version.as_deref() == Some("0.1.25")).then_some(1));
+        if format != Some(HISTORY_FORMAT) {
             return Visualizer::default();
         }
         let Ok(mut s) = serde_json::from_slice::<Saved>(&bytes) else { return Visualizer::default() };
-        let gone: Vec<PathBuf> = s.transcripts.files.keys().filter(|f| !f.exists()).cloned().collect();
-        if gone.iter().any(|f| s.transcripts.files[f].tokens.total.n > 0) {
-            return Visualizer::default();
-        }
-        for f in &gone {
-            s.transcripts.files.remove(f);
-        }
+        s.transcripts.files.retain(|f, t| t.tokens.total.n > 0 || f.exists());
         Visualizer { transcripts: s.transcripts, usage: s.usage, ..Default::default() }
     }
 
@@ -973,6 +969,8 @@ impl Visualizer {
                 add(&mut entry.hours, h, t);
             }
         }
+        // Not those of the transcripts that are gone: `total_bytes` does not have them.
+        let read = || self.all.iter().filter_map(|f| self.transcripts.files.get(f)).map(|t| t.offset).sum::<u64>();
         let mut tools: Vec<(String, u64)> = u.tools.iter().map(|(k, v)| (k.clone(), *v)).collect();
         tools.sort_by_key(|t| Reverse(t.1));
         tools.truncate(14);
@@ -980,7 +978,7 @@ impl Visualizer {
             ready: self.ready,
             scanned: self.scanned,
             total: self.all.len(),
-            read_bytes: if self.ready { self.total_bytes } else { self.transcripts.read_bytes().min(self.total_bytes) },
+            read_bytes: if self.ready { self.total_bytes } else { read().min(self.total_bytes) },
             total_bytes: self.total_bytes,
             first: u.first,
             biggest: u.biggest.clone(),
@@ -1546,8 +1544,8 @@ mod tests {
         fs::remove_dir_all(&home).ok();
     }
 
-    /// What was read is kept on disk: a restored visualizer has the same totals, reads only what was added since, and
-    /// starts from nothing when a transcript it counted is gone.
+    /// What was read is kept on disk: a restored visualizer has the same totals, those of the transcripts that are gone
+    /// too, and reads only what was added since. It starts from nothing when the file has another format.
     #[test]
     fn what_was_read_is_kept_for_the_next_launch() {
         let home = std::env::temp_dir().join(format!("asterism-cache-test-{}", std::process::id()));
@@ -1594,18 +1592,127 @@ mod tests {
         let third = Visualizer::restore(&cache);
         assert_eq!((third.transcripts.files.len(), third.usage_view().days.iter().map(|d| d.t.o).sum::<u64>()), (1, 150));
 
-        // A transcript that counted replies and is gone: the totals cannot be trusted, so nothing is restored.
+        // One that counted replies and is gone keeps them, in the totals and in its session, and is not read again.
         fs::remove_file(&file).unwrap();
-        assert_eq!(Visualizer::restore(&cache).transcripts.read_bytes(), 0);
+        let mut fourth = Visualizer::restore(&cache);
+        assert_eq!(fourth.transcripts.read_bytes(), third.transcripts.read_bytes());
+        assert_eq!(read(&mut fourth).1, 150);
+        let of_sessions =
+            |v: &UsageView| v.sessions.iter().map(|s| (s.id.clone(), s.days.values().map(|d| d[0]).sum())).collect::<Vec<_>>();
+        assert_eq!(of_sessions(&fourth.usage_view()), [("cli:aaa".to_string(), 150.0)]);
+        // How far the reading is only says what is there: here a new file, not read yet, then read.
+        let late = reply("msg_3", 7);
+        fs::write(dir.join("ccc.jsonl"), &late).unwrap();
+        fourth = Visualizer::restore(&cache);
+        fourth.list(&home);
+        let progress = |v: &Visualizer| (v.usage_view().read_bytes, v.usage_view().total_bytes);
+        assert_eq!(progress(&fourth), (0, late.len() as u64));
+        assert_eq!(read(&mut fourth).1, 157);
+        assert_eq!(progress(&fourth), (late.len() as u64, late.len() as u64));
 
-        // Another version's file: only what git said of the worktrees is taken from it, and saved again.
+        // Any app version restores a file of this format, and one of 0.1.25, which had none. Of another format, only
+        // what git said of the worktrees is taken, and saved again.
         let gone = home.join("pitwall/worktrees/shop/api-issue-7").to_str().unwrap().to_string();
-        fs::write(&cache, serde_json::json!({ "version": "0.0.1", "worktrees": { &gone: "api" }, "usage": 1 }).to_string()).unwrap();
-        let fourth = Visualizer::restore(&cache);
-        assert_eq!((fourth.transcripts.read_bytes(), sessions::project_of(&gone)), (0, "api".into()));
-        assert!(fourth.save(&cache));
+        let saved: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+        let known = |format: Option<u32>, version: Option<&str>| {
+            let mut s = saved.clone();
+            (s["format"], s["version"], s["worktrees"]) = (format.into(), version.into(), serde_json::json!({ &gone: "api" }));
+            fs::write(&cache, s.to_string()).unwrap();
+            Visualizer::restore(&cache)
+        };
+        assert_eq!(saved["format"], HISTORY_FORMAT);
+        for (format, version, restored) in [
+            (Some(HISTORY_FORMAT), None, true),
+            (Some(HISTORY_FORMAT), Some("0.0.1"), true),
+            (None, Some("0.1.25"), HISTORY_FORMAT == 1),
+            (None, Some("0.0.1"), false),
+            (None, None, false),
+            (Some(HISTORY_FORMAT + 1), Some("0.1.25"), false),
+        ] {
+            assert_eq!(known(format, version).transcripts.read_bytes() > 0, restored, "format {format:?}, version {version:?}");
+        }
+        let last = known(Some(HISTORY_FORMAT + 1), None);
+        assert_eq!(sessions::project_of(&gone), "api");
+        assert!(last.save(&cache));
         let kept: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
         assert_eq!(kept["worktrees"][&gone], "api");
+        fs::remove_dir_all(&home).ok();
+    }
+
+    /// What is saved of a made-up session and its subagent is what `history.json` in the fixtures says. Its format
+    /// number has to go up when that changes: an app that restores an older file would mix two ways to count.
+    #[test]
+    fn what_is_saved_only_changes_with_its_format_number() {
+        use serde_json::json;
+        let home = std::env::temp_dir().join(format!("asterism-format-test-{}", std::process::id()));
+        let (dir, cache) = (home.join(".claude/projects/-srv-api"), home.join("history.json"));
+        fs::create_dir_all(dir.join("aaa/subagents")).unwrap();
+        // The same local hour from the first line to the last, in every time zone.
+        let at = |min: u32| format!("2026-11-08T12:{min:02}:00Z");
+        let line = |kind: &str, min: u32, message: Value| {
+            json!({ "type": kind, "timestamp": at(min), "cwd": "/srv/api", "slug": "calm-sea", "entrypoint": "cli", "message": message })
+                .to_string()
+        };
+        let reply = |id: &str, model: &str, min: u32, usage: Value, content: Value| {
+            line("assistant", min, json!({ "id": id, "model": model, "usage": usage, "content": content }))
+        };
+        let send = |id: &str| {
+            let input = json!({ "to": "bbb", "summary": "Review", "message": "Look at it" });
+            json!([{ "type": "tool_use", "id": id, "name": "SendMessage", "input": input }])
+        };
+        let whole = json!({ "input_tokens": 1_000_000, "output_tokens": 2_000_000, "cache_read_input_tokens": 3_000_000,
+            "cache_creation_input_tokens": 4_000_000, "cache_creation": { "ephemeral_1h_input_tokens": 1_000_000 }, "speed": "fast",
+            "iterations": [{ "type": "message" }, { "type": "advisor_message", "model": "claude-next-9", "output_tokens": 5 }] });
+        let sent = json!([{ "type": "tool_result", "tool_use_id": "t1", "content": "{\"success\":true,\"message\":\"sent\"}" }]);
+        let copied = reply("msg_1", "claude-test-1", 2, whole, send("t1"));
+        let main = [
+            line("user", 0, json!({ "content": "<command-name>/clear</command-name>" })),
+            line("user", 1, json!({ "content": "Fix the **login** page" })),
+            json!({ "type": "custom-title", "customTitle": "Login" }).to_string(),
+            reply("msg_1", "claude-test-1", 1, json!({ "output_tokens": 1 }), json!([])),
+            copied.clone(),
+            line("user", 3, json!({ "content": sent })),
+            reply("msg_2", "<synthetic>", 4, json!({ "output_tokens": 9 }), json!([])),
+            reply("msg_3", "claude-test-1", 5, json!({ "output_tokens": 0 }), send("t2")),
+            r#"{"type":"assist"#.into(), // the rest is not written yet
+        ];
+        let done = json!([{ "type": "text", "text": "Done" }]);
+        let sub = [copied, reply("msg_4", "claude-test-1-20261101", 6, json!({ "output_tokens": 500_000 }), done), String::new()];
+        // The session is the newest, so it is read first and its reply is not the copy.
+        for (file, text, age) in [("aaa.jsonl", main.join("\n"), 0), ("aaa/subagents/agent-a1.jsonl", sub.join("\n"), 60)] {
+            fs::write(dir.join(file), text).unwrap();
+            let f = fs::File::options().write(true).open(dir.join(file)).unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(1_800_000_000 - age)).unwrap();
+        }
+        // Prices of its own: new built-in ones change nothing here.
+        let row = json!({ "litellm_provider": "anthropic", "input_cost_per_token": 4e-6, "output_cost_per_token": 2e-5,
+            "cache_read_input_token_cost": 1e-6 });
+        let mut viz = Visualizer::default();
+        viz.usage.prices = Prices::from_list(&json!({ "claude-test-1": row }), "2026-12-22").unwrap();
+        let now = sessions::iso_ms(&at(9)).unwrap();
+        for _ in 0..2 {
+            viz.build(&home, &[], &[], now);
+        }
+        assert!(viz.usage_view().ready && viz.save(&cache));
+
+        // Compared without what differs from one run to the next: the time zone, the folder, the order of the sets.
+        let hour =
+            chrono::DateTime::from_timestamp_millis(now as i64).unwrap().with_timezone(&chrono::Local).format("%Y-%m-%dT%H").to_string();
+        let text = fs::read_to_string(&cache).unwrap().replace(&hour, "<hour>").replace(&hour[..10], "<day>");
+        let mut saved: Value = serde_json::from_str(&text).unwrap();
+        saved.as_object_mut().unwrap().remove("worktrees"); // the whole process's: other tests add to them
+        let name = |f: &String| Path::new(f).file_name().unwrap().to_str().unwrap().to_string();
+        let files = saved["transcripts"]["files"].as_object().unwrap().iter().map(|(f, t)| (name(f), t.clone())).collect();
+        saved["transcripts"]["files"] = Value::Object(files);
+        for set in ["seen", "tool_ids", "day", "hour"] {
+            saved["usage"][set].as_array_mut().unwrap().sort_by_key(Value::to_string);
+        }
+        let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/history.json")).unwrap();
+        assert!(
+            saved == fixture,
+            "what history.json keeps has changed: raise HISTORY_FORMAT in graph.rs, so that the files already saved are read \
+             again, then make this crates/core/tests/fixtures/history.json, with the new number:\n{saved:#}"
+        );
         fs::remove_dir_all(&home).ok();
     }
 
