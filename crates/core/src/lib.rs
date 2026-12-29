@@ -11,6 +11,7 @@ pub mod remote;
 pub mod running;
 pub mod sessions;
 pub mod text;
+mod threads;
 pub mod transcripts;
 pub mod usage;
 

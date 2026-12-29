@@ -6,11 +6,13 @@ use crate::host::{HostSampler, Proc};
 use crate::running::{self, StartedBy};
 use crate::sessions;
 use crate::text;
+use crate::threads;
 use crate::transcripts::{Move, Sent, Transcript, Transcripts, ms};
 use crate::usage::{self, Biggest, DayKey, Prices, Totals, Usage};
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -326,6 +328,7 @@ struct Subagent {
 }
 
 /// What a subagent's meta file said when it was last parsed: again only when its date or size changes.
+#[derive(Clone)]
 struct Meta {
     modified: Option<SystemTime>,
     size: u64,
@@ -347,6 +350,39 @@ impl Meta {
             agent_type: s("agentType"),
         })
     }
+}
+
+/// What the file system says of an entry of a project's folder: the transcripts there and the subagents, `known` being
+/// those of the last time. It is a transcript, or the folder of a session, named after its transcript.
+fn look_at(f: &Path, known: Option<&BTreeMap<String, Subagent>>) -> (Vec<(PathBuf, fs::Metadata)>, BTreeMap<String, Subagent>) {
+    let is_transcript = |f: &Path| f.extension().is_some_and(|e| e == "jsonl");
+    let (mut files, mut agents) = (Vec::new(), BTreeMap::<String, Subagent>::new());
+    if is_transcript(f) {
+        files.extend(fs::metadata(f).ok().map(|md| (f.to_path_buf(), md)));
+        return (files, agents);
+    }
+    for a in entries(&f.join("subagents")) {
+        let id = |end: &str| Some(a.file_name()?.to_str()?.strip_prefix("agent-")?.strip_suffix(end)?.to_string());
+        if is_transcript(&a) {
+            let Ok(md) = fs::metadata(&a) else { continue };
+            if let Some(id) = id(".jsonl") {
+                agents.entry(id).or_default().transcript = Some(a.clone());
+            }
+            files.push((a, md));
+        } else if let (Some(id), Ok(md)) = (id(".meta.json"), fs::metadata(&a)) {
+            let same = |m: &&Meta| m.modified == md.modified().ok() && m.size == md.len();
+            let meta = known.and_then(|k| k.get(&id)?.meta.as_ref()).filter(same).cloned().or_else(|| Meta::parse(&a, &md));
+            agents.entry(id).or_default().meta = meta;
+        }
+    }
+    for a in entries(&f.join("subagents/workflows")).flat_map(|run| entries(&run).collect::<Vec<_>>()) {
+        // Not the journal.jsonl next to them, nor their meta files: they are not drawn.
+        let Some(id) = a.file_name().and_then(|n| n.to_str()?.strip_prefix("agent-")?.strip_suffix(".jsonl")) else { continue };
+        let Ok(md) = fs::metadata(&a) else { continue };
+        agents.entry(id.to_string()).or_default().transcript = Some(a.clone());
+        files.push((a, md));
+    }
+    (files, agents)
 }
 
 fn node(id: &str, kind: NodeKind, title: &str, project: &str) -> Node {
@@ -426,20 +462,18 @@ struct Save<'a> {
     usage: &'a Usage,
 }
 
-/// The part of a `Save` that any format has: what git said of the worktrees, which may be deleted since.
+/// A `Save` read back. Any format has what git said of the worktrees, which may be deleted since; the rest is parsed only
+/// when it has this one.
 #[derive(Deserialize)]
-struct SavedByAny {
+struct Saved<'a> {
     format: Option<u32>,
     /// The app's, up to 0.1.25, which had no format number.
     version: Option<String>,
     #[serde(default)]
     worktrees: HashMap<String, String>,
-}
-
-#[derive(Deserialize)]
-struct Saved {
-    transcripts: Transcripts,
-    usage: Usage,
+    #[serde(borrow)]
+    transcripts: Option<&'a RawValue>,
+    usage: Option<&'a RawValue>,
 }
 
 impl Visualizer {
@@ -463,16 +497,24 @@ impl Visualizer {
     #[must_use]
     pub fn restore(path: &Path) -> Visualizer {
         let bytes = fs::read(path).unwrap_or_default();
-        let Ok(any) = serde_json::from_slice::<SavedByAny>(&bytes) else { return Visualizer::default() };
-        sessions::remember_worktrees(any.worktrees);
+        let Ok(saved) = serde_json::from_slice::<Saved>(&bytes) else { return Visualizer::default() };
+        sessions::remember_worktrees(saved.worktrees);
         // 0.1.25 counted as format 1 does.
-        let format = any.format.or((any.version.as_deref() == Some("0.1.25")).then_some(1));
+        let format = saved.format.or((saved.version.as_deref() == Some("0.1.25")).then_some(1));
         if format != Some(HISTORY_FORMAT) {
             return Visualizer::default();
         }
-        let Ok(mut s) = serde_json::from_slice::<Saved>(&bytes) else { return Visualizer::default() };
-        s.transcripts.files.retain(|f, t| t.tokens.total.n > 0 || f.exists());
-        Visualizer { transcripts: s.transcripts, usage: s.usage, ..Default::default() }
+        // Both are long to parse on a large history.
+        let (transcripts, usage) = std::thread::scope(|s| {
+            let usage = s.spawn(|| Usage::restore(saved.usage?.get()));
+            let mut transcripts = saved.transcripts.and_then(|t| serde_json::from_str::<Transcripts>(t.get()).ok());
+            if let Some(t) = &mut transcripts {
+                t.files.retain(|f, t| t.tokens.total.n > 0 || f.exists());
+            }
+            (transcripts, usage.join().ok().flatten())
+        });
+        let (Some(transcripts), Some(usage)) = (transcripts, usage) else { return Visualizer::default() };
+        Visualizer { transcripts, usage, ..Default::default() }
     }
 
     /// Every transcript there is, and the subagents of each session. The file system is asked about each file here,
@@ -481,46 +523,24 @@ impl Visualizer {
         if !self.ready && !self.all.is_empty() {
             return;
         }
-        let is_transcript = |f: &Path| f.extension().is_some_and(|e| e == "jsonl");
-        let (mut all, mut bytes, mut before) = (Vec::with_capacity(self.all.len()), 0, std::mem::take(&mut self.agents));
+        let (mut all, mut bytes, before) = (Vec::with_capacity(self.all.len()), 0, std::mem::take(&mut self.agents));
         self.index.clear();
-        for f in entries(&home.join(".claude/projects")).flat_map(|dir| entries(&dir).collect::<Vec<_>>()) {
-            if is_transcript(&f) {
-                let Ok(md) = fs::metadata(&f) else { continue };
-                self.transcripts.look(&f, &md);
+        // The first map waits for tens of thousands of looks at the disk: several threads take them in less time. Later
+        // ones do not: threads get in each other's way there, and a step every 2 s would use three times the processor.
+        let threads = if self.ready { 1 } else { threads::most() };
+        let projects: Vec<PathBuf> = entries(&home.join(".claude/projects")).collect();
+        let found = threads::each(threads, &projects, |dir| entries(dir).collect::<Vec<_>>()).concat();
+        let looked = threads::each(threads, &found, |f| look_at(f, before.get(f)));
+        for (f, (files, agents)) in found.into_iter().zip(looked) {
+            for (path, md) in files {
+                self.transcripts.look(&path, &md);
                 bytes += md.len();
-                if let Some(stem) = f.file_stem().and_then(|s| s.to_str()) {
+                if path == f
+                    && let Some(stem) = f.file_stem().and_then(|s| s.to_str())
+                {
                     self.index.insert(stem.to_string(), f.clone());
                 }
-                all.push(f);
-                continue;
-            }
-            // Else a session's folder, named after its transcript.
-            let (mut known, mut agents) = (before.remove(&f).unwrap_or_default(), BTreeMap::<String, Subagent>::new());
-            for a in entries(&f.join("subagents")) {
-                let id = |end: &str| Some(a.file_name()?.to_str()?.strip_prefix("agent-")?.strip_suffix(end)?.to_string());
-                if is_transcript(&a) {
-                    let Ok(md) = fs::metadata(&a) else { continue };
-                    self.transcripts.look(&a, &md);
-                    bytes += md.len();
-                    if let Some(id) = id(".jsonl") {
-                        agents.entry(id).or_default().transcript = Some(a.clone());
-                    }
-                    all.push(a);
-                } else if let (Some(id), Ok(md)) = (id(".meta.json"), fs::metadata(&a)) {
-                    let same = |m: &Meta| m.modified == md.modified().ok() && m.size == md.len();
-                    let meta = known.remove(&id).and_then(|a| a.meta).filter(same).or_else(|| Meta::parse(&a, &md));
-                    agents.entry(id).or_default().meta = meta;
-                }
-            }
-            for a in entries(&f.join("subagents/workflows")).flat_map(|run| entries(&run).collect::<Vec<_>>()) {
-                // Not the journal.jsonl next to them, nor their meta files: they are not drawn.
-                let Some(id) = a.file_name().and_then(|n| n.to_str()?.strip_prefix("agent-")?.strip_suffix(".jsonl")) else { continue };
-                let Ok(md) = fs::metadata(&a) else { continue };
-                self.transcripts.look(&a, &md);
-                bytes += md.len();
-                agents.entry(id.to_string()).or_default().transcript = Some(a.clone());
-                all.push(a);
+                all.push(path);
             }
             if !agents.is_empty() {
                 self.agents.insert(f, agents);
@@ -1146,7 +1166,14 @@ pub fn follow(
     prices: impl Fn() -> Option<Arc<Prices>>,
     mut send: impl FnMut(Arc<Graph>, Arc<UsageView>) -> bool,
 ) {
-    let (mut host, mut f) = (HostSampler::default(), Follower::new(cache.map_or_else(Visualizer::default, Visualizer::restore)));
+    // The first map waits for the saved history and for the desktop app's sessions: both are read at the same time, and
+    // the first step decodes only what changed since.
+    let (mut host, mut f) = (HostSampler::default(), Follower::new(Visualizer::default()));
+    std::thread::scope(|s| {
+        let restored = cache.map(|path| s.spawn(|| Visualizer::restore(path)));
+        f.store.refresh(home);
+        f.viz = restored.and_then(|r| r.join().ok()).unwrap_or_default();
+    });
     // What the file on disk holds, as bytes of transcripts read, and when it was last written.
     let (mut kept, mut kept_at) = (f.viz.transcripts.read_bytes(), Instant::now() - SAVE_EVERY);
     let mut worktrees = sessions::worktrees_known();

@@ -5,6 +5,7 @@ use crate::transcripts::{Block, Line, Message, string};
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// What a model's tokens cost, in $ per million.
@@ -380,6 +381,20 @@ pub fn day_key(ms: u64) -> String {
 }
 
 impl Usage {
+    /// Reads back a usage kept as JSON; none when it is not one. The ids are nearly all of it, two million on a large
+    /// history: each kind is parsed on its own thread.
+    pub(crate) fn restore(json: &str) -> Option<Usage> {
+        let mut parts: HashMap<&str, &RawValue> = serde_json::from_str(json).ok()?;
+        let none = serde_json::from_str("[]").ok()?;
+        let (seen, tool_ids) = (parts.insert("seen", none)?, parts.insert("tool_ids", none)?);
+        let set = |raw: &RawValue| Some(serde_json::from_str::<Vec<String>>(raw.get()).ok()?.into_iter().collect::<HashSet<_>>());
+        std::thread::scope(|s| {
+            let (seen, tool_ids) = (s.spawn(|| set(seen)), s.spawn(|| set(tool_ids)));
+            let rest = serde_json::to_string(&parts).and_then(|rest| serde_json::from_str::<Usage>(&rest));
+            Some(Usage { seen: seen.join().ok()??, tool_ids: tool_ids.join().ok()??, ..rest.ok()? })
+        })
+    }
+
     /// Counts what one assistant line spent, in a transcript whose totals are `file`. `agent`: it is a subagent's.
     pub fn add_spent(&mut self, file: &mut FileTotals, line: Spent, agent: bool, now_ms: u64) {
         for (id, name) in line.tools {
@@ -670,5 +685,25 @@ mod tests {
         assert_eq!(of(&u, "claude-opus-5-5").map(|t| (t.0, t.1)), Some((200, 1)));
         assert_eq!((f.total.o, f.total.n, u.day.len(), u.hour.len()), (1_000_200, 1, 2, 2));
         assert_eq!(u.biggest.map(|b| b.o), Some(200), "an advisor call is not a reply");
+    }
+    /// A usage read back knows what it counted: a fork that copies a reply and its tool call adds nothing.
+    #[test]
+    fn a_restored_usage_counts_nothing_twice() {
+        let reply = json!({ "type": "assistant", "timestamp": "2026-10-30T12:00:00Z", "message": { "id": "msg_1", "model": "claude-opus-5-5",
+            "usage": { "output_tokens": 10 }, "content": [{ "type": "tool_use", "id": "tu1", "name": "Bash" }] } });
+        let mut u = Usage::default();
+        u.add(&mut FileTotals::default(), &reply, false, 0);
+        let saved = serde_json::to_string(&u).unwrap();
+        let mut back = Usage::restore(&saved).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&u).unwrap());
+        back.add(&mut FileTotals::default(), &reply, false, 0);
+        assert_eq!((back.version, back.tools["Bash"], back.day.values().map(|t| t.o).sum::<u64>()), (1, 1, 10));
+
+        let without = |k: &str| {
+            let mut v: Value = serde_json::from_str(&saved).unwrap();
+            v.as_object_mut().unwrap().remove(k);
+            Usage::restore(&v.to_string()).is_none()
+        };
+        assert!(["seen", "tool_ids", "prices"].into_iter().all(without), "a part is missing: it is no usage");
     }
 }
