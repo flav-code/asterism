@@ -4,7 +4,7 @@ use crate::attribute::norm_path;
 use crate::desktop::{DesktopSession, DesktopStore};
 use crate::host::{HostSampler, Proc};
 use crate::running::{self, StartedBy};
-use crate::sessions;
+use crate::sessions::{self, Place};
 use crate::text;
 use crate::threads;
 use crate::transcripts::{Move, Sent, Transcript, Transcripts, ms};
@@ -458,12 +458,14 @@ const HISTORY_FORMAT: u32 = 1;
 struct Save<'a> {
     format: u32,
     worktrees: HashMap<String, String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    places: HashMap<String, Place>,
     transcripts: &'a Transcripts,
     usage: &'a Usage,
 }
 
-/// A `Save` read back. Any format has what git said of the worktrees, which may be deleted since; the rest is parsed only
-/// when it has this one.
+/// A `Save` read back. Any format has what git said of the worktrees, which may be deleted since, and what other machines
+/// said of their sessions, which may be closed since; the rest is parsed only when it has this one.
 #[derive(Deserialize)]
 struct Saved<'a> {
     format: Option<u32>,
@@ -471,6 +473,8 @@ struct Saved<'a> {
     version: Option<String>,
     #[serde(default)]
     worktrees: HashMap<String, String>,
+    #[serde(default)]
+    places: HashMap<String, Place>,
     #[serde(borrow)]
     transcripts: Option<&'a RawValue>,
     usage: Option<&'a RawValue>,
@@ -481,7 +485,8 @@ impl Visualizer {
     /// False when it could not be written, which costs only that next read.
     pub fn save(&self, path: &Path) -> bool {
         let tmp = path.with_extension("tmp");
-        let save = Save { format: HISTORY_FORMAT, worktrees: sessions::worktrees(), transcripts: &self.transcripts, usage: &self.usage };
+        let (worktrees, places) = (sessions::worktrees(), sessions::places());
+        let save = Save { format: HISTORY_FORMAT, worktrees, places, transcripts: &self.transcripts, usage: &self.usage };
         let written = fs::File::create(&tmp).ok().and_then(|f| {
             let mut out = std::io::BufWriter::new(f);
             serde_json::to_writer(&mut out, &save).ok()?;
@@ -499,6 +504,7 @@ impl Visualizer {
         let bytes = fs::read(path).unwrap_or_default();
         let Ok(saved) = serde_json::from_slice::<Saved>(&bytes) else { return Visualizer::default() };
         sessions::remember_worktrees(saved.worktrees);
+        sessions::remember_places(saved.places);
         // 0.1.25 counted as format 1 does.
         let format = saved.format.or((saved.version.as_deref() == Some("0.1.25")).then_some(1));
         if format != Some(HISTORY_FORMAT) {
@@ -1210,12 +1216,18 @@ pub fn follow(
 }
 
 /// This computer's map with those of other machines, each named: their sessions carry the machine's name. A session
-/// already on the map stays once (the same machine added twice, or this one).
+/// already on the map stays once (the same machine added twice, or this one). One that the desktop app reaches over SSH
+/// has the project and the worktree its own machine gives, or gave before the session ended: this computer only has its
+/// path to name it from.
 #[must_use]
 pub fn merge_graphs(local: &Graph, others: &[(&str, &Graph)]) -> Graph {
     let mut g = local.clone();
     let mut ids: HashSet<String> = g.nodes.iter().map(|n| n.id.clone()).collect();
     let mut msg_ids: HashSet<String> = g.messages.iter().map(|m| m.id.clone()).collect();
+    // The sessions this computer's desktop app reaches over SSH.
+    let reached: HashSet<&str> =
+        local.nodes.iter().filter(|n| n.kind == NodeKind::Desktop && !n.machine.is_empty()).map(|n| n.id.as_str()).collect();
+    let mut told: HashSet<&str> = HashSet::new();
     for &(name, og) in others {
         // Sessions named only by a message or a process get their id from it: two machines can use the same one.
         let id = |id: &str| match id.split_once(':') {
@@ -1227,6 +1239,15 @@ pub fn merge_graphs(local: &Graph, others: &[(&str, &Graph)]) -> Graph {
             if let Some(mine) = g.nodes.iter_mut().find(|m| m.id == n.id && !m.machine.is_empty() && !m.live) {
                 (mine.live, mine.pid, mine.started_by, mine.machine) = (true, n.pid, n.started_by, name.to_string());
                 (mine.status, mine.status_at, mine.now) = (n.status.clone(), n.status_at, n.now.clone());
+            }
+        }
+        // Not from a machine that only reaches it too, nor from a message there that names it.
+        let own = |n: &&Node| matches!(n.kind, NodeKind::Desktop | NodeKind::Cli) && n.machine.is_empty();
+        for n in og.nodes.iter().filter(|n| reached.contains(n.id.as_str())).filter(own) {
+            // The first one that tells: the same machine added twice would give it two names in turn, at each map.
+            if !matches!(n.project.as_str(), "" | "?") && told.insert(&n.id) {
+                let place = Place { machine: name.to_string(), project: n.project.clone(), worktree: n.worktree.clone() };
+                sessions::learn_place(&n.id, place);
             }
         }
         let added: HashSet<String> = og.nodes.iter().map(|n| id(&n.id)).filter(|i| !ids.contains(i)).collect();
@@ -1244,10 +1265,25 @@ pub fn merge_graphs(local: &Graph, others: &[(&str, &Graph)]) -> Graph {
         ids.extend(added);
     }
     g.messages.sort_by_key(|m| m.ts);
+    let places: HashMap<&str, Place> = reached.into_iter().filter_map(|id| Some((id, sessions::place_of(id)?))).collect();
+    if places.is_empty() {
+        return g;
+    }
+    for n in &mut g.nodes {
+        let Some(place) = places.get(n.parent.as_deref().unwrap_or(&n.id)) else { continue };
+        n.project.clone_from(&place.project);
+        // The name it had while it ran, so its bubble stays; not that of a machine since renamed or removed.
+        if others.iter().any(|(name, _)| *name == place.machine) {
+            n.machine.clone_from(&place.machine);
+        }
+        if n.parent.is_none() && place.worktree.is_some() {
+            n.worktree.clone_from(&place.worktree);
+        }
+    }
     g
 }
 
-/// This computer's token usage with that of other machines.
+/// This computer's token usage with that of other machines. The sessions have the projects `merge_graphs` gave them.
 #[must_use]
 pub fn merge_usage(local: &UsageView, others: &[&UsageView]) -> UsageView {
     let mut u = local.clone();
@@ -1275,6 +1311,11 @@ pub fn merge_usage(local: &UsageView, others: &[&UsageView]) -> UsageView {
             }
             *list = by.into_iter().collect();
             list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        }
+    }
+    for s in &mut u.sessions {
+        if let Some(place) = sessions::place_of(&s.id) {
+            s.project = place.project;
         }
     }
     u
@@ -1460,6 +1501,91 @@ mod tests {
         assert_eq!((ids(true), ids(false)), (vec!["cli:a", "pid:7"], vec!["local_a", "cli:b", "pid:vps/7"]));
         assert!(g.nodes.iter().filter(|n| !n.runs_here()).all(|n| n.machine == "vps" && n.started_by.is_none()));
         assert_eq!(g.nodes[2].title, "Ship it");
+    }
+
+    /// A session the desktop app reaches over SSH is named by its own machine, which asks git there, and keeps that name
+    /// once it ends, also at the next launch.
+    #[test]
+    fn a_session_over_ssh_has_the_names_its_machine_gives() {
+        let wt = |w: &str| Some(w.to_string());
+        let session = |machine: &str, project: &str, worktree: Option<String>| Node {
+            machine: machine.into(),
+            worktree,
+            ..node("local_far", NodeKind::Desktop, "Ship it", project)
+        };
+        let sub = |project: &str| Node { parent: Some("local_far".into()), ..node("agent:far", NodeKind::Agent, "Look", project) };
+        let local = Graph {
+            nodes: vec![session("10.0.0.2", "app-fix", None), Node { machine: "10.0.0.2".into(), ..sub("app-fix") }],
+            ..Graph::default()
+        };
+        let used = SessionUsage {
+            id: "local_far".into(),
+            title: "Ship it".into(),
+            project: "app-fix".into(),
+            kind: NodeKind::Desktop,
+            days: BTreeMap::new(),
+            hours: BTreeMap::new(),
+        };
+        let usage = UsageView { sessions: vec![used], ..UsageView::default() };
+        let names = |g: &Graph| -> Vec<(String, String, String, Option<String>)> {
+            g.nodes.iter().map(|n| (n.id.clone(), n.project.clone(), n.machine.clone(), n.worktree.clone())).collect()
+        };
+        let named = |project: &str, machine: &str, worktree: &str| {
+            let of = |id: &str, worktree| (id.to_string(), project.to_string(), machine.to_string(), worktree);
+            vec![of("local_far", wt(worktree)), of("agent:far", None)]
+        };
+
+        // Its machine gave nothing yet, or only names it in a message, or reaches it over SSH too, or has no folder.
+        let ghost = node("local_far", NodeKind::Ghost, "Ship it", "other");
+        for n in [ghost, session("box", "other", wt("/w/other")), session("", "?", None)] {
+            let g = merge_graphs(&local, &[("vps", &Graph { nodes: vec![n], ..Graph::default() })]);
+            assert_eq!(names(&g), names(&local));
+        }
+        assert_eq!(merge_usage(&usage, &[]).sessions[0].project, "app-fix");
+
+        let open = Node { live: true, kind: NodeKind::Cli, ..session("", "app", wt("/home/me/app-fix")) };
+        let there = Graph { nodes: vec![open, sub("app")], ..Graph::default() };
+        let g = merge_graphs(&local, &[("vps", &there)]);
+        assert_eq!(names(&g), named("app", "vps", "/home/me/app-fix"), "each on the map once");
+        assert!(g.nodes[0].live);
+        assert_eq!(merge_usage(&usage, &[&usage]).sessions.iter().map(|s| s.project.as_str()).collect::<Vec<_>>(), ["app"]);
+
+        // The same machine added twice is one place: nothing new to save at each map.
+        assert_eq!(names(&merge_graphs(&local, &[("vps", &there), ("vps-2", &there)])), names(&g));
+        assert_eq!(sessions::place_of("local_far").unwrap().machine, "vps");
+
+        // It ended: its machine does not give this id any more.
+        let ended = Graph::default();
+        let g = merge_graphs(&local, &[("vps", &ended)]);
+        assert_eq!(names(&g), named("app", "vps", "/home/me/app-fix"));
+        assert!(!g.nodes[0].live);
+        // The machine can't be reached, or has another name now: only the machine's name is the desktop app's.
+        for others in [&[][..], &[("renamed", &ended)]] {
+            assert_eq!(names(&merge_graphs(&local, others)), named("app", "10.0.0.2", "/home/me/app-fix"));
+        }
+
+        // Kept on disk: here for another session, as if the app had been closed since.
+        let cache = std::env::temp_dir().join(format!("asterism-places-test-{}.json", std::process::id()));
+        assert!(Visualizer::default().save(&cache));
+        let text = fs::read_to_string(&cache).unwrap();
+        fs::write(&cache, text.replace("local_far", "local_later")).unwrap();
+        let _ = Visualizer::restore(&cache);
+        fs::remove_file(&cache).ok();
+        let later = Graph { nodes: vec![Node { id: "local_later".into(), ..local.nodes[0].clone() }], ..Graph::default() };
+        assert_eq!(merge_graphs(&later, &[]).nodes[0].project, "app");
+    }
+
+    #[test]
+    fn a_session_of_this_computer_keeps_its_names_when_another_machine_has_its_id() {
+        let session = |project: &str, worktree: &str| Node {
+            live: true,
+            worktree: Some(worktree.into()),
+            ..node("local_near", NodeKind::Desktop, "Ship it", project)
+        };
+        let local = Graph { nodes: vec![session("app", "/w/app-fix")], ..Graph::default() };
+        let there = Graph { nodes: vec![session("other", "/w/other")], ..Graph::default() };
+        assert_eq!(merge_graphs(&local, &[("vps", &there)]).nodes, local.nodes);
+        assert!(sessions::place_of("local_near").is_none());
     }
 
     /// On a server the desktop app reaches over SSH, a session it started keeps the desktop session's id.
@@ -1904,7 +2030,9 @@ mod tests {
             chrono::DateTime::from_timestamp_millis(now as i64).unwrap().with_timezone(&chrono::Local).format("%Y-%m-%dT%H").to_string();
         let text = fs::read_to_string(&cache).unwrap().replace(&hour, "<hour>").replace(&hour[..10], "<day>");
         let mut saved: Value = serde_json::from_str(&text).unwrap();
-        saved.as_object_mut().unwrap().remove("worktrees"); // the whole process's: other tests add to them
+        for shared in ["worktrees", "places"] {
+            saved.as_object_mut().unwrap().remove(shared); // the whole process's: other tests add to them
+        }
         let name = |f: &String| Path::new(f).file_name().unwrap().to_str().unwrap().to_string();
         let files = saved["transcripts"]["files"].as_object().unwrap().iter().map(|(f, t)| (name(f), t.clone())).collect();
         saved["transcripts"]["files"] = Value::Object(files);

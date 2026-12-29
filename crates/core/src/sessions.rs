@@ -80,9 +80,9 @@ pub(crate) fn worktrees() -> HashMap<String, String> {
     projects().by_git.clone()
 }
 
-/// How many there are: it grows when there is something new to save.
+/// How many there are, and how often a place was learned: it grows when there is something new to save.
 pub(crate) fn worktrees_known() -> usize {
-    projects().by_git.len()
+    projects().by_git.len() + places_learned()
 }
 
 /// Takes back what `worktrees` gave at an earlier launch.
@@ -93,6 +93,62 @@ pub(crate) fn remember_worktrees(saved: HashMap<String, String>) {
 fn projects() -> MutexGuard<'static, Projects> {
     static PROJECTS: LazyLock<Mutex<Projects>> = LazyLock::new(Mutex::default);
     PROJECTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where a session that the desktop app reaches over SSH works, as its own machine said it: git was asked there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Place {
+    /// The machine's name in the settings.
+    pub machine: String,
+    pub project: String,
+    pub worktree: Option<String>,
+}
+
+/// The place of each of these sessions, by the desktop app's id. Kept, and saved: its machine only gives a session that
+/// id while it is open.
+#[derive(Default)]
+struct Places {
+    by_session: HashMap<String, Place>,
+    learned: usize,
+}
+
+fn known_places() -> MutexGuard<'static, Places> {
+    static PLACES: LazyLock<Mutex<Places>> = LazyLock::new(Mutex::default);
+    PLACES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn place_of(session: &str) -> Option<Place> {
+    known_places().by_session.get(session).cloned()
+}
+
+/// Keeps what a session's machine says now, instead of what it said before.
+pub(crate) fn learn_place(session: &str, place: Place) {
+    let mut known = known_places();
+    if known.by_session.get(session) != Some(&place) {
+        known.by_session.insert(session.to_string(), place);
+        known.learned += 1;
+    }
+}
+
+/// How often a place was new or changed: what was named with them is named again when this moves.
+#[must_use]
+pub fn places_learned() -> usize {
+    known_places().learned
+}
+
+/// Every place, to be saved.
+pub(crate) fn places() -> HashMap<String, Place> {
+    known_places().by_session.clone()
+}
+
+/// Takes back what `places` gave at an earlier launch. What a machine said since wins.
+pub(crate) fn remember_places(saved: HashMap<String, Place>) {
+    let mut known = known_places();
+    known.learned += saved.len();
+    for (session, place) in saved {
+        known.by_session.entry(session).or_insert(place);
+    }
 }
 
 /// The project of each folder met so far: the map asks for all of them every 2 s, and the disk is read once for each.
