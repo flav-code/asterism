@@ -1,6 +1,10 @@
 //! The map and usage on this machine, to compare with other tools: `cargo run --release -p asterism-core --example graph`.
 //! With a file name after it, what was read is restored from that file first and kept in it at the end.
-use asterism_core::{desktop::DesktopStore, graph::Visualizer, host::HostSampler};
+use asterism_core::{
+    desktop::DesktopStore,
+    graph::{MAP_EVERY, Visualizer},
+    host::HostSampler,
+};
 use std::collections::BTreeMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +31,7 @@ fn main() {
         if u.ready {
             break g;
         }
+        viz.read_on(now(), MAP_EVERY); // as `follow` does
     };
     println!("full scan in {:?} over {builds} builds", start.elapsed());
     if let Some(cache) = &cache {

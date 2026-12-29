@@ -1,6 +1,7 @@
 //! Token usage read from transcripts: per day and model, per hour, per minute (the last two hours), tools,
 //! the biggest reply. A reply spans several transcript lines and forks copy history, so everything is counted
 //! once per message id (and tool calls once per tool_use id), from the reply's most complete line.
+use crate::transcripts::{Block, Line, Message, string};
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -231,8 +232,48 @@ struct Reply {
 }
 
 impl Reply {
+    fn of(prices: &Prices, m: &Message, ts: u64) -> Option<Reply> {
+        let (id, model) = (string(m.id)?, string(m.model)?);
+        let u: Value = serde_json::from_str(m.usage?.get()).ok()?;
+        let own = totals(prices, &model, &u, 1);
+        // A continued transcript can start with a copy of a real reply whose counters are all zero.
+        if model == "<synthetic>" || own.all() == 0 {
+            return None;
+        }
+        let mut parts = vec![(model, own)];
+        // Calls to an advisor model are not in the reply's own counters; the "message" iterations are.
+        for it in u.get("iterations").and_then(Value::as_array).into_iter().flatten() {
+            if it.get("type").and_then(Value::as_str) == Some("advisor_message")
+                && let Some(advisor) = it.get("model").and_then(Value::as_str)
+            {
+                parts.push((advisor.to_string(), totals(prices, advisor, it, 0)));
+            }
+        }
+        parts.retain(|(_, t)| t.all() > 0);
+        Some(Reply { id, ts, parts })
+    }
     fn tokens(&self) -> u64 {
         self.parts.iter().map(|(_, t)| t.all()).sum()
+    }
+}
+
+/// What an assistant line spent, taken out of it at some prices, for `Usage::add_spent` to count.
+pub struct Spent {
+    /// Its tool calls: id, and name without its server's.
+    tools: Vec<(String, String)>,
+    /// None when it counts for nothing.
+    reply: Option<Reply>,
+    cwd: Option<String>,
+    slug: Option<String>,
+}
+
+impl Spent {
+    pub(crate) fn of(prices: &Prices, line: &Line, m: &Message, blocks: &[Block], ts: u64) -> Spent {
+        let tools = blocks.iter().filter(|b| b.is_tool_use()).filter_map(|b| {
+            let name = string(b.name)?;
+            Some((string(b.id)?, name.rsplit("__").next().unwrap_or(&name).to_string()))
+        });
+        Spent { tools: tools.collect(), reply: Reply::of(prices, m, ts), cwd: string(line.cwd), slug: string(line.slug) }
     }
 }
 
@@ -339,56 +380,31 @@ pub fn day_key(ms: u64) -> String {
 }
 
 impl Usage {
-    /// Counts one assistant line `j` of a transcript whose totals are `file`. `agent`: the transcript is a subagent's.
-    pub fn add(&mut self, file: &mut FileTotals, j: &Value, agent: bool, now_ms: u64) {
-        let Some(m) = j.get("message") else { return };
-        for b in m.get("content").and_then(Value::as_array).into_iter().flatten() {
-            if b.get("type").and_then(Value::as_str) == Some("tool_use")
-                && let (Some(id), Some(name)) = (b.get("id").and_then(Value::as_str), b.get("name").and_then(Value::as_str))
-                && self.tool_ids.insert(id.to_string())
-            {
-                *self.tools.entry(name.rsplit("__").next().unwrap_or(name).to_string()).or_default() += 1;
+    /// Counts what one assistant line spent, in a transcript whose totals are `file`. `agent`: it is a subagent's.
+    pub fn add_spent(&mut self, file: &mut FileTotals, line: Spent, agent: bool, now_ms: u64) {
+        for (id, name) in line.tools {
+            if self.tool_ids.insert(id) {
+                *self.tools.entry(name).or_default() += 1;
             }
         }
-        let (Some(id), Some(model), Some(u)) =
-            (m.get("id").and_then(Value::as_str), m.get("model").and_then(Value::as_str), m.get("usage"))
-        else {
-            return;
-        };
-        let own = totals(&self.prices, model, u, 1);
-        // A continued transcript can start with a copy of a real reply whose counters are all zero.
-        if model == "<synthetic>" || own.all() == 0 {
-            return;
-        }
-        let mut parts = vec![(model.to_string(), own)];
-        // Calls to an advisor model are not in the reply's own counters; the "message" iterations are.
-        for it in u.get("iterations").and_then(Value::as_array).into_iter().flatten() {
-            if it.get("type").and_then(Value::as_str) == Some("advisor_message")
-                && let Some(advisor) = it.get("model").and_then(Value::as_str)
-            {
-                parts.push((advisor.to_string(), totals(&self.prices, advisor, it, 0)));
-            }
-        }
-        parts.retain(|(_, t)| t.all() > 0);
-        let ts = j.get("timestamp").and_then(Value::as_str).and_then(crate::sessions::iso_ms).unwrap_or(0);
-        let reply = Reply { id: id.to_string(), ts, parts };
+        let Some(reply) = line.reply else { return };
         if let Some(old) = file.last.take_if(|old| old.id == reply.id && old.tokens() < reply.tokens()) {
             self.uncount(file, &old, agent);
         } else if !self.seen.insert(reply.id.clone()) {
             return;
         }
         self.count(file, &reply, agent, now_ms);
-        file.last = Some(reply);
         if file.cwd.is_none() {
-            file.cwd = j.get("cwd").and_then(Value::as_str).map(str::to_string);
-            file.slug = j.get("slug").and_then(Value::as_str).map(str::to_string);
+            (file.cwd, file.slug) = (line.cwd, line.slug);
         }
+        let ((model, own), ts) = (&reply.parts[0], reply.ts);
         if self.biggest.as_ref().is_none_or(|b| own.o > b.o) {
-            self.biggest = Some(Biggest { o: own.o, ts, model: model.to_string() });
+            self.biggest = Some(Biggest { o: own.o, ts, model: model.clone() });
         }
         if self.first == 0 || ts < self.first {
             self.first = ts;
         }
+        file.last = Some(reply);
         self.version += 1;
     }
 
@@ -455,7 +471,15 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcripts::{What, parse};
     use serde_json::json;
+
+    impl Usage {
+        fn add(&mut self, file: &mut FileTotals, line: &Value, agent: bool, now_ms: u64) {
+            let Some(What::Said(Some(spent), ..)) = parse(&line.to_string(), &self.prices) else { panic!("{line}") };
+            self.add_spent(file, spent, agent, now_ms);
+        }
+    }
 
     /// LiteLLM's list on 2026-12-22: its Anthropic rows, whole for three models, and two of other providers.
     fn list() -> Value {
