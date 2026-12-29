@@ -84,6 +84,9 @@ pub struct Node {
     /// The folder of the worktree it works in, when it does.
     #[serde(default)]
     pub worktree: Option<String>,
+    /// The issue it works on, for demo mode only: its made-up title names none.
+    #[serde(skip)]
+    pub issue: Option<String>,
     pub created_at: u64,
     pub last_at: u64,
     pub archived: bool,
@@ -394,6 +397,7 @@ fn node(id: &str, kind: NodeKind, title: &str, project: &str) -> Node {
         project: project.into(),
         cwd: None,
         worktree: None,
+        issue: None,
         created_at: 0,
         last_at: 0,
         archived: false,
