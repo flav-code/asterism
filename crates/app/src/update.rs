@@ -642,7 +642,17 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let log = dir.join("opened");
         let open = bin.join("open");
-        std::fs::write(&open, format!("#!/bin/sh\ncat \"$2/text\" >> '{}'\n{script}\n", log.display())).unwrap();
+        std::fs::write(
+            &open,
+            format!(
+                r#"#!/bin/sh
+cat "$2/text" >> '{}'
+{script}
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
         prepare(&apps, &file);
 
