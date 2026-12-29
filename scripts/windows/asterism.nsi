@@ -4,6 +4,7 @@
 ; Run with /S it installs silently (the app's own updates do that), then starts Asterism again.
 Unicode true
 !include "FileFunc.nsh"
+!include "LogicLib.nsh"
 
 !define NAME "Asterism"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${NAME}"
@@ -32,8 +33,18 @@ UninstPage instfiles
 
 Section
   SetOutPath "$INSTDIR"
-  ; An update quits the app before running this; still, give its process a moment to let go of the exe.
-  Sleep 500
+  ; An update quits the app as it runs this: wait for its process to let go of the exe, 5 s at most.
+  ${If} ${FileExists} "$INSTDIR\asterism.exe"
+    ${For} $0 1 100
+      ClearErrors
+      FileOpen $1 "$INSTDIR\asterism.exe" a
+      ${IfNot} ${Errors}
+        FileClose $1
+        ${ExitFor}
+      ${EndIf}
+      Sleep 50
+    ${Next}
+  ${EndIf}
   File "/oname=asterism.exe" "${EXE}"
   File "/oname=icon.ico" "..\..\crates\app\assets\icon.ico"
   WriteUninstaller "$INSTDIR\uninstall.exe"
