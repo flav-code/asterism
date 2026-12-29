@@ -1,11 +1,12 @@
 //! Demo mode (snapshot builds, `MDB_DEMO=1`): the real map and usage, with every name made up. Session titles,
-//! projects, branches, folders, messages, commands and tools are replaced by invented ones (the same session always
-//! gets the same), so screenshots show the shape of real work without saying what it is.
+//! projects, branches, folders, messages, commands, tools, custom subagent types and other machines are replaced by
+//! invented ones (the same session always gets the same), so screenshots show the shape of real work without saying
+//! what it is.
 use asterism_core::accounts::{Account, Limit, Status, Window};
 use asterism_core::graph::{Graph, Node, NodeKind, UsageView};
 use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
 /// Titles are a verb and a thing: 12 × 30 = 360 different ones, so sessions rarely share one.
@@ -45,8 +46,12 @@ const THINGS: &[&str] = &[
 ];
 /// Tools named as they are everywhere; any other (from an MCP server, say) is just "Tool".
 const TOOLS: &[&str] = &["Bash", "Read", "Edit", "Write", "Grep", "Glob", "Task", "WebFetch", "WebSearch", "reply"];
+/// Subagent types that everyone has, and `agent`, given when the type is not known; any other is just "custom-agent".
+const AGENT_TYPES: &[&str] =
+    &["agent", "general-purpose", "Explore", "Plan", "claude", "claude-code-guide", "statusline-setup", "output-style-setup", "fork"];
 const AGENTS: &[&str] = &["Explore the codebase", "Run the test suite", "Review the diff", "Search the docs", "Check the logs"];
 const PROJECTS: &[&str] = &["web", "api", "mobile", "infra", "docs", "design", "data", "cli", "site", "lab", "sdk", "ops"];
+const MACHINES: &[&str] = &["devbox", "studio", "homelab", "build-server", "gpu-box", "staging"];
 const SAYS: &[&str] =
     &["Status update", "Review done, two comments", "Tests pass", "Need a decision on the schema", "Merged", "Found the cause"];
 
@@ -67,6 +72,10 @@ fn title(k: usize) -> String {
 
 fn tool(name: &str) -> String {
     if TOOLS.contains(&name) { name.into() } else { "Tool".into() }
+}
+
+fn agent_type(name: &str) -> String {
+    if AGENT_TYPES.contains(&name) { name.into() } else { "custom-agent".into() }
 }
 
 pub fn on() -> bool {
@@ -112,6 +121,13 @@ pub fn graph(g: &Graph) -> Graph {
         .enumerate()
         .map(|(i, (p, _))| (p.clone(), PROJECTS.get(i).map_or(format!("project-{i}"), |s| s.to_string())))
         .collect();
+    // Each other machine its own name; this computer's is empty, and stays so.
+    let others: BTreeSet<String> = g.nodes.iter().filter(|n| !n.machine.is_empty()).map(|n| n.machine.clone()).collect();
+    let machine: HashMap<String, String> = others
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| (m, MACHINES.get(i).map_or_else(|| format!("machine-{i}"), |s| s.to_string())))
+        .collect();
     // Sessions in a fixed order, each with its own title: stepping by a number prime to 360 visits every one.
     let mut ids: Vec<&str> =
         g.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Desktop | NodeKind::Cli)).map(|n| n.id.as_str()).collect();
@@ -127,6 +143,8 @@ pub fn graph(g: &Graph) -> Graph {
             _ => titles.get(&n.id).cloned().unwrap_or_else(|| "Fix the build".into()),
         };
         n.project = project.get(&n.project).cloned().unwrap_or_else(|| "web".into());
+        n.machine = machine.get(&n.machine).cloned().unwrap_or_default();
+        n.agent_type = n.agent_type.as_deref().map(agent_type);
         (n.cwd, n.branch, n.profile, n.pid) = (None, None, None, None);
         n.prs.clear();
         if let Some(m) = n.now.as_mut() {
@@ -209,5 +227,44 @@ mod tests {
         assert_eq!((&alone.sessions[2].title, &alone.sessions[2].project), (&gone.title, &gone.project));
         assert_eq!(made.tools, [("Tool".to_string(), 10), ("Bash".to_string(), 5), ("Read".to_string(), 1)]);
         assert!(made.sessions.iter().zip(&u.sessions).all(|(a, b)| (&a.id, &a.days) == (&b.id, &b.days)));
+    }
+
+    #[test]
+    fn the_map_has_no_custom_subagent_type_nor_real_machine() {
+        let node = |id: &str, kind: &str, agent_type: Option<&str>, machine: &str| -> Node {
+            serde_json::from_value(json!({ "id": id, "kind": kind, "title": "secret title", "project": "secret-project",
+                "created_at": 0, "last_at": 0, "archived": false, "live": true, "status": "idle", "status_at": 0,
+                "turns": 0, "scheduled": false, "prs": [], "agent_type": agent_type, "machine": machine,
+                "worktree": (kind == "desktop").then_some("tree") }))
+            .unwrap()
+        };
+        let mut nodes = vec![
+            node("agent:a", "agent", Some("secret-reviewer"), ""),
+            node("agent:b", "agent", Some("Explore"), ""),
+            node("agent:c", "agent", Some("agent"), ""),
+            node("desktop:here", "desktop", None, ""),
+            node("desktop:a1", "desktop", None, "secret-a"),
+            node("desktop:a2", "desktop", None, "secret-a"),
+            node("desktop:b", "desktop", None, "secret-b"),
+        ];
+        // More machines than there are made-up names.
+        nodes.extend((0..MACHINES.len()).map(|i| node(&format!("cli:{i}"), "cli", None, &format!("secret-more-{i}"))));
+        let real = Graph { nodes, ..Graph::default() };
+        let made = graph(&real);
+
+        let types: Vec<Option<&str>> = made.nodes.iter().take(4).map(|n| n.agent_type.as_deref()).collect();
+        assert_eq!(types, [Some("custom-agent"), Some("Explore"), Some("agent"), None]);
+        assert!(made.nodes.iter().all(|n| !n.machine.contains("secret")));
+        assert!(made.nodes[3].machine.is_empty() && made.nodes[3].runs_here());
+        // Two sessions share a machine, or a group on the map, exactly when they did before.
+        let work = crate::bubbles::work_of;
+        for (a, x) in real.nodes.iter().zip(&made.nodes) {
+            for (b, y) in real.nodes.iter().zip(&made.nodes) {
+                assert_eq!(a.machine == b.machine, x.machine == y.machine, "{} {}", a.id, b.id);
+                assert_eq!(work(a) == work(b), work(x) == work(y), "{} {}", a.id, b.id);
+            }
+        }
+        let names = |g: &Graph| g.nodes.iter().map(|n| n.machine.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&made), names(&graph(&real)));
     }
 }
