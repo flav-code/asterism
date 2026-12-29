@@ -1,7 +1,8 @@
 //! Updates: a thread asks GitHub for the latest release now and then; when it is newer, it downloads the installer
 //! for this machine in the background and checks its SHA-256 against the one GitHub publishes. The bar then shows a
-//! green arrow; a click installs it and starts the app again. Only an installed app updates (an `.app` bundle on
-//! macOS, the install folder on Windows), never one run from a source checkout.
+//! green arrow; a click checks the file again, downloads it again if need be, installs it and starts the app again. Only
+//! an installed app updates (an `.app` bundle on macOS, the install folder on Windows), never one run from a source
+//! checkout.
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -32,6 +33,7 @@ pub enum State {
     Ready {
         version: String,
         file: PathBuf,
+        sha256: String,
     },
 }
 
@@ -138,28 +140,58 @@ pub fn newer(remote: &str, local: &str) -> bool {
 pub fn start() -> watch::Receiver<State> {
     let tx = STATE.get_or_init(|| watch::channel(State::Idle).0);
     let rx = tx.subscribe();
-    // What an earlier update left behind (its download, the copied bundle) goes; a pending one downloads again.
-    std::fs::remove_dir_all(std::env::temp_dir().join("asterism-update")).ok();
     if installed_at().is_none() || std::env::var("ASTERISM_NO_UPDATES").is_ok() {
         return rx;
     }
+    let lock = hold(&folder());
     std::thread::Builder::new()
         .name("updates".into())
         .spawn(move || {
+            let _held = lock; // for as long as the app runs
             // ASTERISM_UPDATE_URL (a test release) checks right away.
             std::thread::sleep(if std::env::var("ASTERISM_UPDATE_URL").is_ok() { Duration::from_secs(2) } else { FIRST_CHECK });
+            // Not at launch: until then, the script of an update may still be swapping the bundles.
+            remove_left(&downloads());
             loop {
                 if let Err(e) = check_once(tx) {
                     eprintln!("update check: {e}");
                 }
-                if matches!(*tx.borrow(), State::Ready { .. }) || tx.is_closed() {
-                    break; // one update waits for its click; the next check is after a restart
+                if tx.is_closed() {
+                    break;
                 }
                 std::thread::sleep(CHECK_EVERY);
             }
         })
         .ok();
     rx
+}
+
+/// Where downloads wait for their click, next to the settings: the system cleans its temporary folder by itself.
+fn downloads() -> PathBuf {
+    crate::settings::data_dir().join("updates")
+}
+
+/// This Asterism's own part of it: several can run at once.
+fn folder() -> PathBuf {
+    downloads().join(std::process::id().to_string())
+}
+
+/// Marks `dir` as the one of an Asterism that runs, until the file returned is closed.
+fn hold(dir: &Path) -> std::io::Result<File> {
+    std::fs::create_dir_all(dir)?;
+    let lock = File::create(dir.join("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Removes what the Asterisms that quit left behind: their downloads, the copied bundles.
+fn remove_left(downloads: &Path) {
+    for dir in std::fs::read_dir(downloads).into_iter().flatten().flatten().map(|e| e.path()) {
+        let running = File::open(dir.join("lock")).is_ok_and(|lock| lock.try_lock().is_err());
+        if !running {
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
 }
 
 pub fn agent() -> ureq::Agent {
@@ -189,12 +221,12 @@ pub fn check_now() -> Checked {
         let exe = std::env::current_exe().unwrap_or_default().to_string_lossy().to_lowercase().replace('\\', "/");
         return if exe.contains("/scoop/apps/") { Checked::Scoop } else { Checked::NotInstalled };
     };
-    if let Err(e) = check_once(tx) {
-        return Checked::Failed(e);
-    }
-    match &*tx.borrow() {
-        State::Ready { version, .. } | State::Downloading { version, .. } => Checked::Ready(version.clone()),
-        State::Idle => Checked::UpToDate,
+    let checked = check_once(tx);
+    match (&*tx.borrow(), checked) {
+        // One that waits is offered even when the check for a newer one failed.
+        (State::Ready { version, .. } | State::Downloading { version, .. }, _) => Checked::Ready(version.clone()),
+        (State::Idle, Err(e)) => Checked::Failed(e),
+        (State::Idle, Ok(())) => Checked::UpToDate,
     }
 }
 
@@ -202,39 +234,64 @@ fn check_once(tx: &watch::Sender<State>) -> Result<(), String> {
     // Tokio's lock, taken from plain threads: unlike std's it is never poisoned, so a check that panicked does not
     // stop the next ones.
     let _one = CHECKING.blocking_lock();
-    if matches!(*tx.borrow(), State::Ready { .. }) {
-        return Ok(()); // already downloaded: it waits for its click
-    }
-    check(tx)
+    // An update that waits does not stop the checks: a newer one takes its place.
+    let than = match &*tx.borrow() {
+        State::Ready { version, .. } => version.clone(),
+        _ => env!("CARGO_PKG_VERSION").to_string(),
+    };
+    check(tx, &latest(), &folder(), &than).map(drop)
 }
 
-fn check(tx: &watch::Sender<State>) -> Result<(), String> {
-    let Some(suffix) = asset_suffix() else { return Ok(()) };
-    let api = std::env::var("ASTERISM_UPDATE_URL").unwrap_or_else(|_| format!("https://api.github.com/repos/{REPO}/releases/latest"));
-    let ua = format!("Asterism/{}", env!("CARGO_PKG_VERSION"));
-    let release = release_json(&api)?;
+/// The address that describes the latest release.
+fn latest() -> String {
+    std::env::var("ASTERISM_UPDATE_URL").unwrap_or_else(|_| format!("https://api.github.com/repos/{REPO}/releases/latest"))
+}
+
+/// Downloads the latest release into `dir` when it is newer than `than`: its file then waits for the click. When that
+/// fails, what was ready before still is.
+fn check(tx: &watch::Sender<State>, latest: &str, dir: &Path, than: &str) -> Result<Option<PathBuf>, String> {
+    let Some(suffix) = asset_suffix() else { return Ok(None) };
+    let release = release_json(latest)?;
     let tag = release["tag_name"].as_str().unwrap_or_default();
-    if !newer(tag, env!("CARGO_PKG_VERSION")) {
-        return Ok(());
+    if !newer(tag, than) {
+        return Ok(None);
     }
     let version = tag.trim_start_matches('v').to_string();
     let Some(asset) = release["assets"].as_array().into_iter().flatten().find(|a| a["name"].as_str().is_some_and(|n| n.ends_with(suffix)))
     else {
-        return Ok(()); // this release has nothing for this machine
+        return Ok(None); // this release has nothing for this machine
     };
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let file = dir.join(asset["name"].as_str().unwrap_or_default());
+
+    let before = tx.send_replace(State::Downloading { version: version.clone(), done: 0.0 });
+    let sha256 = match download(tx, &version, asset, &file) {
+        Ok(sum) => sum,
+        Err(e) => {
+            std::fs::remove_file(&file).ok();
+            tx.send_replace(before);
+            return Err(e);
+        }
+    };
+    if let State::Ready { file: old, .. } = before
+        && old != file
+    {
+        std::fs::remove_file(old).ok();
+    }
+    tx.send_replace(State::Ready { version, file: file.clone(), sha256 });
+    Ok(Some(file))
+}
+
+/// Downloads a release's `asset` to `file`, and gives its SHA-256.
+fn download(tx: &watch::Sender<State>, version: &str, asset: &serde_json::Value, file: &Path) -> Result<String, String> {
     let (name, url) = (asset["name"].as_str().unwrap_or_default(), asset["browser_download_url"].as_str().unwrap_or_default());
     let size = asset["size"].as_u64().unwrap_or(0);
     let digest = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_lowercase);
-    let dir = std::env::temp_dir().join("asterism-update");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file = dir.join(name);
-
-    tx.send_replace(State::Downloading { version: version.clone(), done: 0.0 });
+    let ua = format!("Asterism/{}", env!("CARGO_PKG_VERSION"));
     let mut res = agent().get(url).header("User-Agent", &ua).call().map_err(|e| e.to_string())?;
     let total = res.body().content_length().unwrap_or(size).max(1);
     let mut reader = res.body_mut().as_reader();
-    let mut out = File::create(&file).map_err(|e| e.to_string())?;
-    let mut hash = Sha256::new();
+    let mut out = File::create(file).map_err(|e| e.to_string())?;
     let (mut buf, mut got) = (vec![0u8; 256 * 1024], 0u64);
     loop {
         let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
@@ -242,25 +299,64 @@ fn check(tx: &watch::Sender<State>) -> Result<(), String> {
             break;
         }
         out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        hash.update(&buf[..n]);
         got += n as u64;
-        tx.send_replace(State::Downloading { version: version.clone(), done: (got as f32 / total as f32).min(1.0) });
+        tx.send_replace(State::Downloading { version: version.to_string(), done: (got as f32 / total as f32).min(1.0) });
     }
-    out.flush().map_err(|e| e.to_string())?;
-    let sum: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let sum = sha256_of(file).map_err(|e| e.to_string())?;
     // GitHub publishes each asset's SHA-256: a file that doesn't match is never installed.
-    if digest.as_deref().is_some_and(|d| d != sum) || (size > 0 && got != size) {
-        std::fs::remove_file(&file).ok();
-        tx.send_replace(State::Idle);
+    if digest.is_some_and(|d| d != sum) || (size > 0 && got != size) {
         return Err(format!("{name}: the download doesn't match the release"));
     }
-    tx.send_replace(State::Ready { version, file });
-    Ok(())
+    Ok(sum)
 }
 
-/// Installs the downloaded update and starts the new version; the caller quits the app right after.
-pub fn apply(file: &Path) -> Result<(), String> {
+fn sha256_of(file: &Path) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut File::open(file)?, &mut hash)?;
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Installs the update that waits and starts the new version; the caller quits the app right after. It blocks, a whole
+/// download at times: call it off the window's thread.
+pub fn install() -> Result<(), String> {
     let at = installed_at().ok_or("not an installed app")?;
+    let tx = STATE.get().ok_or("no update is ready")?;
+    let _one = CHECKING.blocking_lock();
+    let file = intact(tx, &latest(), &folder())?;
+    apply(&file, &at).inspect_err(|_| {
+        // It would fail the same way again: the next click starts from a fresh download.
+        std::fs::remove_file(&file).ok();
+    })
+}
+
+/// The file that waits for its click, downloaded again when it is gone or is no longer the release's.
+fn intact(tx: &watch::Sender<State>, latest: &str, dir: &Path) -> Result<PathBuf, String> {
+    let waiting = tx.borrow().clone();
+    if let State::Ready { file, sha256, .. } = waiting
+        && sha256_of(&file).is_ok_and(|sum| sum == sha256)
+    {
+        return Ok(file);
+    }
+    check(tx, latest, dir, env!("CARGO_PKG_VERSION"))?.ok_or_else(|| "the release is no longer there".to_string())
+}
+
+/// Runs a command to its end; when it fails, the error is what it printed about it.
+fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
+    let out = Command::new(cmd).args(args).output().map_err(|e| format!("{cmd}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let why = reason(&String::from_utf8_lossy(&out.stderr));
+    Err(if why.is_empty() { format!("{cmd} failed ({})", out.status) } else { why })
+}
+
+/// What a command's error output says of its failure, without its warnings: hdiutil says each time that it is deprecated.
+fn reason(stderr: &str) -> String {
+    stderr.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains(": WARNING: ")).collect::<Vec<_>>().join("\n")
+}
+
+/// Installs `file` over the copy that is `at`, and starts the new version once this app has quit.
+fn apply(file: &Path, at: &Path) -> Result<(), String> {
     if cfg!(target_os = "macos") {
         // Copy the new bundle out of the disk image, then a small script waits for this app to quit, swaps the
         // bundles and opens the new one.
@@ -268,18 +364,12 @@ pub fn apply(file: &Path) -> Result<(), String> {
         std::fs::remove_dir_all(&work).ok();
         let mount = work.join("mnt");
         std::fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
-        let run = |cmd: &str, args: &[&str]| {
-            Command::new(cmd)
-                .args(args)
-                .status()
-                .map_err(|e| e.to_string())
-                .and_then(|s| if s.success() { Ok(()) } else { Err(format!("{cmd} failed")) })
-        };
         let m = mount.to_string_lossy().to_string();
         run("hdiutil", &["attach", "-nobrowse", "-readonly", "-mountpoint", &m, &file.to_string_lossy()])?;
         let new = work.join("Asterism.app");
         let copied = run("ditto", &[&format!("{m}/Asterism.app"), &new.to_string_lossy()]);
-        run("hdiutil", &["detach", &m, "-quiet"]).ok();
+        // Forced: an image that stays mounted there would make the next click fail.
+        run("hdiutil", &["detach", &m, "-force", "-quiet"]).ok();
         copied?;
         let script = format!(
             "while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; rm -rf \"{old}\" && mv \"{new}\" \"{old}\" && open \"{old}\"; rm -rf \"{work}\"",
@@ -298,7 +388,8 @@ pub fn apply(file: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Section, newer, parse_notes};
+    use super::*;
+    use std::net::TcpListener;
 
     #[test]
     fn compares_versions() {
@@ -317,5 +408,99 @@ mod tests {
             [section("New", &["A search over each column", "Notes after an update"]), section("Other", &["One"])]
         );
         assert_eq!(parse_notes("## Install\n- nothing new is said"), []);
+    }
+
+    /// A folder of its own for `test`, empty.
+    fn scratch(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("asterism-{test}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Serves a release whose installer holds `body`, published with the SHA-256 of `signed`; gives its address.
+    fn release(version: &str, body: &'static str, signed: &str) -> String {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", server.local_addr().unwrap());
+        let sum: String = Sha256::digest(signed).iter().map(|b| format!("{b:02x}")).collect();
+        let name = format!("Asterism-{version}{}", asset_suffix().unwrap());
+        let asset = serde_json::json!({
+            "name": name, "browser_download_url": format!("{at}/file"), "size": body.len(), "digest": format!("sha256:{sum}"),
+        });
+        let latest = serde_json::json!({ "tag_name": format!("v{version}"), "assets": [asset] }).to_string();
+        std::thread::spawn(move || {
+            for mut client in server.incoming().flatten() {
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    if client.read(&mut byte).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    asked.push(byte[0]);
+                }
+                let answer = if asked.starts_with(b"GET /file") { body } else { &latest };
+                write!(client, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).ok();
+            }
+        });
+        at
+    }
+
+    #[test]
+    fn an_update_that_is_gone_or_changed_is_downloaded_again() {
+        let (dir, tx) = (scratch("intact"), watch::channel(State::Idle).0);
+        let url = release("99.0.0", "the installer", "the installer");
+        let file = check(&tx, &url, &dir, "0.1.0").unwrap().expect("a newer release");
+        // Nothing answers at this address: a file that is as it should be is not asked again.
+        assert_eq!(intact(&tx, "http://127.0.0.1:1", &dir), Ok(file.clone()));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(intact(&tx, &url, &dir), Ok(file.clone()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "the installer");
+
+        std::fs::write(&file, "the instal").unwrap();
+        assert_eq!(intact(&tx, &url, &dir), Ok(file.clone()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "the installer");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_newer_release_takes_the_place_of_the_one_that_waits() {
+        let (dir, tx) = (scratch("newer"), watch::channel(State::Idle).0);
+        let old = check(&tx, &release("98.0.0", "old", "old"), &dir, "0.1.0").unwrap().unwrap();
+        let waiting = tx.borrow().clone();
+
+        // One that can't be had leaves the first as it was.
+        assert!(check(&tx, &release("99.0.0", "new", "not that"), &dir, "98.0.0").is_err());
+        assert_eq!(*tx.borrow(), waiting);
+        assert!(old.is_file());
+
+        let new = check(&tx, &release("99.0.0", "new", "new"), &dir, "98.0.0").unwrap().unwrap();
+        assert!(matches!(&*tx.borrow(), State::Ready { version, file, .. } if version == "99.0.0" && *file == new));
+        assert!(new.is_file() && !old.exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_launch_keeps_the_download_of_another_that_runs() {
+        let downloads = scratch("left");
+        let (running, quit) = (downloads.join("1"), downloads.join("2"));
+        let lock = hold(&running).unwrap();
+        drop(hold(&quit).unwrap());
+        remove_left(&downloads);
+        assert!(running.exists() && !quit.exists());
+        drop(lock);
+        remove_left(&downloads);
+        assert!(!running.exists());
+        std::fs::remove_dir_all(downloads).ok();
+    }
+
+    #[test]
+    fn a_command_that_fails_says_why() {
+        // Cargo stands for hdiutil: it is on every machine that runs the tests.
+        let why = run(env!("CARGO"), &["no-such-command"]).unwrap_err();
+        assert!(why.contains("no such command"), "{why}");
+        assert_eq!(run(env!("CARGO"), &["--version"]), Ok(()));
+        let hdiutil = "hdiutil: WARNING: 'hdiutil attach' is deprecated.\nhdiutil: attach failed - image not recognized\n";
+        assert_eq!(reason(hdiutil), "hdiutil: attach failed - image not recognized");
     }
 }
